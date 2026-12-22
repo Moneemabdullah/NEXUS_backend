@@ -404,6 +404,8 @@ async def test_status_unconfigured_and_unconnected(client_for: ClientFactory) ->
         "account_label": None,
         "granted_services": [],
         "missing_services": ["calendar", "classroom", "gmail"],
+        "capabilities": {"calendar_write": False},
+        "missing_capabilities": ["calendar_write"],
         "scopes": [],
         "token_expires_at": None,
         "last_synced_at": None,
@@ -552,3 +554,62 @@ async def test_no_secrets_in_responses_or_logs(
     assert "google_code_exchange_failed" in captured.out  # logging is captured
     assert_no_secrets(everything)
     assert state not in everything and state2 not in everything
+
+
+# --- Phase 6: calendar_write capability ------------------------------------------------------
+
+EVENTS_OWNED = "https://www.googleapis.com/auth/calendar.events.owned"
+
+
+async def test_authorize_with_calendar_write_capability(client_for: ClientFactory) -> None:
+    async with client_for() as c:
+        response = await c.post(
+            f"{BASE}/authorize", headers=ALICE, json={"capabilities": ["calendar_write"]}
+        )
+    assert response.status_code == 201, response.text
+    assert response.json()["scopes"] == scopes_for(list(ALL_SERVICES), ["calendar_write"])
+    query = parse_qs(urlsplit(response.json()["authorization_url"]).query)
+    assert EVENTS_OWNED in query["scope"][0].split()
+
+
+@pytest.mark.parametrize(
+    "body", [{"capabilities": []}, {"capabilities": ["gmail_send"]}, {"capabilities": "x"}]
+)
+async def test_authorize_rejects_unknown_capability(client_for: ClientFactory, body: Any) -> None:
+    async with client_for() as c:
+        response = await c.post(f"{BASE}/authorize", headers=ALICE, json=body)
+    assert response.status_code == 422
+
+
+async def test_reauthorize_for_write_keeps_granted_services(
+    client_for: ClientFactory, factory: Factory
+) -> None:
+    alice = await user_by_email(factory, "alice@example.com")
+    async with factory() as session:
+        await connect_google(session, alice, services=("calendar", "gmail"))
+    async with client_for() as c:
+        response = await c.post(
+            f"{BASE}/authorize",
+            headers=ALICE,
+            json={"services": ["calendar"], "capabilities": ["calendar_write"]},
+        )
+    assert response.status_code == 201
+    # include_granted_scopes=false: the new grant replaces the old one, so Gmail is asked again.
+    assert response.json()["scopes"] == scopes_for(["calendar", "gmail"], ["calendar_write"])
+
+
+async def test_status_reports_calendar_write_capability(client_for: ClientFactory) -> None:
+    token = token_response(services=["calendar"])
+    token["scope"] += " " + EVENTS_OWNED
+    async with client_for() as c:
+        state = await authorize(c, capabilities=["calendar_write"])
+        with use_google(google_http(token)):
+            callback = await c.get(f"{BASE}/callback", params={"state": state, "code": AUTH_CODE})
+        assert callback.status_code == 200, callback.text
+        response = await c.get(f"{BASE}/status", headers=ALICE)
+    body = response.json()
+    assert body["granted_services"] == ["calendar"]
+    assert body["capabilities"] == {"calendar_write": True}
+    assert body["missing_capabilities"] == []
+    assert EVENTS_OWNED in body["scopes"]
+    assert_no_secrets(response.text, callback.text)

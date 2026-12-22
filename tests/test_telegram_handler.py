@@ -398,19 +398,6 @@ async def test_today_without_schedule(db_session: AsyncSession) -> None:
     assert "No schedule planned for today." in bot.texts[0]
 
 
-async def test_briefing_runs_through_conversation_service(db_session: AsyncSession) -> None:
-    user, _ = await owner(db_session)
-    provider = FakeProvider([text("Focus on **one** thing.")])
-    bot = FakeBot()
-    outcome = await send(make_deps(db_session, bot=bot, provider=provider), 1, "/briefing")
-    assert outcome == "command:/briefing"
-    assert "daily briefing" in str(provider.calls[0].messages[-1].content)
-    assert bot.texts[-1] == "Focus on <b>one</b> thing."
-    account = await reload_account(db_session, user.id)
-    conversation = await db_session.get(Conversation, account.conversation_id)
-    assert conversation is not None and conversation.channel is ConversationChannel.TELEGRAM
-
-
 # --- ordinary messages ----------------------------------------------------------------------
 
 

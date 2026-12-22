@@ -7,7 +7,15 @@ raise errors (one-shot or persistent) per method.
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.telegram.api import BotInfo, InlineKeyboard, ReplyMarkup, SentMessage, WebhookInfo
+from app.telegram.api import (
+    BotInfo,
+    InlineKeyboard,
+    ReplyMarkup,
+    SentMessage,
+    TelegramFile,
+    TelegramFileTooLargeError,
+    WebhookInfo,
+)
 from app.telegram.errors import TelegramError
 from app.telegram.schemas import TgUpdate
 
@@ -29,6 +37,15 @@ class FakeBot:
     webhook_url: str = ""
     next_message_id: int = 1000
     closed: bool = False
+    # file_id -> (file_path, bytes, size reported by getFile) for get_file/download_file.
+    files: dict[str, tuple[str, bytes, int | None]] = field(default_factory=dict)
+
+    def add_file(
+        self, file_id: str, data: bytes, *, path: str | None = None, size: int | None = -1
+    ) -> None:
+        """Serve ``data`` for ``file_id``. ``size`` -1 reports the real size; None hides it."""
+        reported = len(data) if size == -1 else size
+        self.files[file_id] = (path or f"documents/{file_id}.bin", data, reported)
 
     def _record(self, method: str, **kwargs: Any) -> None:
         self.calls.append(BotCall(method, kwargs))
@@ -134,6 +151,22 @@ class FakeBot:
     async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
         self._record("set_my_commands", commands=list(commands))
 
+    async def get_file(self, file_id: str) -> TelegramFile:
+        self._record("get_file", file_id=file_id)
+        path, _, size = self.files.get(file_id, ("", b"", None))
+        return TelegramFile(
+            file_id=file_id, file_unique_id=f"u-{file_id}", file_size=size, file_path=path or None
+        )
+
+    async def download_file(self, file_path: str, *, max_bytes: int) -> bytes:
+        self._record("download_file", file_path=file_path, max_bytes=max_bytes)
+        for path, data, _ in self.files.values():
+            if path == file_path:
+                if len(data) > max_bytes:
+                    raise TelegramFileTooLargeError("The file is too large.")
+                return data
+        raise TelegramError("not found", error_code=404)
+
     async def aclose(self) -> None:
         self.closed = True
 
@@ -165,6 +198,43 @@ def message_update(
     }
 
 
+def media_update(
+    update_id: int,
+    *,
+    document: dict[str, Any] | None = None,
+    photo: list[dict[str, Any]] | None = None,
+    caption: str | None = None,
+    user_id: int = OWNER_TG_ID,
+    chat_type: str = "private",
+) -> dict[str, Any]:
+    """Raw webhook JSON for a document or photo message (no text)."""
+    raw = message_update(update_id, "", user_id=user_id, chat_type=chat_type)
+    message = raw["message"]
+    del message["text"]
+    if document is not None:
+        message["document"] = document
+    if photo is not None:
+        message["photo"] = photo
+    if caption is not None:
+        message["caption"] = caption
+    return raw
+
+
+def reply_update(
+    update_id: int, text: str, *, reply_to_message_id: int, user_id: int = OWNER_TG_ID
+) -> dict[str, Any]:
+    """Raw webhook JSON for a text message replying to a bot message."""
+    raw = message_update(update_id, text, user_id=user_id)
+    raw["message"]["reply_to_message"] = {
+        "message_id": reply_to_message_id,
+        "date": 1_766_399_000,
+        "chat": {"id": user_id, "type": "private"},
+        "from": {"id": 42, "is_bot": True, "first_name": "NEXUS"},
+        "text": "earlier NEXUS message",
+    }
+    return raw
+
+
 def callback_update(
     update_id: int,
     data: str,
@@ -172,10 +242,12 @@ def callback_update(
     user_id: int = OWNER_TG_ID,
     chat_id: int | None = None,
     message_id: int = 500,
+    text: str | None = None,
+    reply_markup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Raw webhook JSON for an inline-button press."""
     chat = chat_id if chat_id is not None else user_id
-    return {
+    raw: dict[str, Any] = {
         "update_id": update_id,
         "callback_query": {
             "id": f"cbq-{update_id}",
@@ -188,6 +260,12 @@ def callback_update(
             "data": data,
         },
     }
+    message: dict[str, Any] = raw["callback_query"]["message"]
+    if text is not None:
+        message["text"] = text
+    if reply_markup is not None:
+        message["reply_markup"] = reply_markup
+    return raw
 
 
 def parse(raw: dict[str, Any]) -> TgUpdate:

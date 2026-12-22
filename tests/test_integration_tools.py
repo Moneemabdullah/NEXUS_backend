@@ -366,7 +366,9 @@ def titles(result: dict[str, Any], key: str = "title") -> list[str]:
 def test_default_registry_lists_integration_tools_with_strict_schemas() -> None:
     registry = build_default_registry()
     names = [t.name for t in registry.list_tools()]
-    assert names == sorted({t.name for t in BUILTIN_TOOLS} | NAMES)
+    # Phase 6 registers more tools (e.g. the approval-gated calendar writes): these must
+    # all be present, and the integration tools are exactly NAMES.
+    assert {t.name for t in BUILTIN_TOOLS} | NAMES <= set(names)
     assert {t.name for t in INTEGRATION_TOOLS} == NAMES
     definitions = {d.name: d for d in registry.definitions()}
     for name in NAMES:

@@ -37,6 +37,7 @@ from tests.test_db_models import (
     EXPECTED_INDEXES,
     EXPECTED_TABLES,
     EXPECTED_UNIQUES,
+    PHASE6_TABLES,
 )
 
 pytestmark = pytest.mark.postgres
@@ -757,7 +758,7 @@ def test_phase4_downgrade_removes_only_phase4_and_reupgrades(server_url: URL) ->
             with eng.connect() as c:
                 insp = inspect(c)
                 assert set(insp.get_table_names()) == (
-                    EXPECTED_TABLES - PHASE4_TABLES - PHASE5_TABLES
+                    EXPECTED_TABLES - PHASE4_TABLES - PHASE5_TABLES - PHASE6_TABLES
                 ) | {"alembic_version"}
                 assert "channel" not in {col["name"] for col in insp.get_columns("conversations")}
                 for _table, name in MESSAGING_CHECKS:
@@ -1134,10 +1135,10 @@ def insert_typed_notification(conn: Connection, user_id: uuid.UUID, kind: str) -
     return notification_id
 
 
-def test_phase5_is_head() -> None:
+def test_phase5_revision_follows_phase4() -> None:
+    # Phase 6 is head now (tests/test_migration_phase6.py checks it).
     cfg = Config(str(ALEMBIC_INI))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == PHASE5_REVISION
     revision = script.get_revision(PHASE5_REVISION)
     assert revision is not None and revision.down_revision == PHASE4_REVISION
 
@@ -1178,9 +1179,9 @@ def test_phase5_downgrade_cleans_data_removes_schema_and_reupgrades(server_url: 
             command.downgrade(cfg, PHASE4_REVISION)
             with eng.connect() as c:
                 insp = inspect(c)
-                assert set(insp.get_table_names()) == (EXPECTED_TABLES - PHASE5_TABLES) | {
-                    "alembic_version"
-                }
+                assert set(insp.get_table_names()) == (
+                    EXPECTED_TABLES - PHASE5_TABLES - PHASE6_TABLES
+                ) | {"alembic_version"}
                 calendar_columns = {col["name"] for col in insp.get_columns("calendar_events")}
                 assert not calendar_columns & PHASE5_CALENDAR_COLUMNS
                 assert "settings" not in {col["name"] for col in insp.get_columns("integrations")}

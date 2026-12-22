@@ -4,6 +4,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,7 +18,7 @@ from app.models import (
     User,
     UserProfile,
 )
-from app.telegram import commands
+from app.telegram import commands, handler
 from tests.fakes import FIXED_NOW, FakeProvider, make_user, text
 from tests.telegram_fakes import STRANGER_TG_ID, FakeBot
 from tests.test_telegram_handler import answers, make_deps, owner, press, send
@@ -228,12 +229,19 @@ async def test_new_view_button_sends_new_message(db_session: AsyncSession) -> No
     assert "no pending tasks" in sent["text"]
 
 
-async def test_briefing_reply_has_followup_buttons(db_session: AsyncSession) -> None:
+async def test_briefing_fallback_has_today_buttons(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Without the briefing builder, /briefing falls back to the deterministic /today view.
+    monkeypatch.setattr(handler, "_optional", lambda module, name: None)
     await owner(db_session)
-    bot, provider = FakeBot(), FakeProvider([text("Here is your briefing.")])
-    await send(make_deps(db_session, bot=bot, provider=provider), 1, "/briefing")
+    bot, provider = FakeBot(), FakeProvider([text("unused")])
+    outcome = await send(make_deps(db_session, bot=bot, provider=provider), 1, "/briefing")
+    assert outcome == "command:/briefing:fallback:unavailable"
     (sent,) = bot.sent("send_message")
-    assert callbacks(sent["reply_markup"]) == ["n:tasks", "n:today"]
+    assert "isn't available" in sent["text"] and "Today" in sent["text"]
+    assert callbacks(sent["reply_markup"]) == ["v:tasks", "v:today"]
+    assert provider.calls == []
 
 
 async def test_ordinary_reply_has_no_buttons(db_session: AsyncSession) -> None:

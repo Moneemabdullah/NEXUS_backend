@@ -1,5 +1,7 @@
 """ToolRegistry: registration rules, lookups, JSON schema definitions and argument validation."""
 
+import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -130,33 +132,104 @@ def test_extra_fields_forbidden() -> None:
     assert "someone-else" not in repr(info.value.issues)
 
 
+# Phase 1-5 tools that must stay registered (Phase 6 modules add more).
+CORE_TOOL_NAMES = {
+    "create_task",
+    "get_calendar_events",
+    "get_classroom_announcements",
+    "get_classroom_assignments",
+    "get_classroom_courses",
+    "get_current_datetime",
+    "get_daily_context",
+    "get_email",
+    "get_important_emails",
+    "get_upcoming_calendar_events",
+    "get_upcoming_deadlines",
+    "get_user_profile",
+    "get_weather",
+    "list_tasks",
+    "reschedule_task",
+    "search_gmail",
+    "update_task_status",
+}
+# Tools that must be SENSITIVE (approval at every autonomy level) when registered.
+SENSITIVE_TOOL_NAMES = {"delete_calendar_event"}
+# Tools that must need approval (WRITE + requires_approval) when registered (PLAN6 H.0).
+APPROVAL_TOOL_NAMES = {
+    "create_calendar_event",
+    "update_calendar_event",
+    "change_fixed_commitment",
+    "import_document_items",
+}
+# PLAN6 H.0: sending email and submitting assignments have no tool at all.
+FORBIDDEN_TOOL_NAME = re.compile(r"send|submit|reply|forward|turn_in")
+
+
 def test_default_registry_has_builtin_tools() -> None:
-    registry = build_default_registry()
-    assert [t.name for t in registry.list_tools()] == sorted(
-        t.name for t in (*BUILTIN_TOOLS, *INTEGRATION_TOOLS)
+    from app.agent.tools import (
+        calendar_write,
+        checkin,
+        documents,
+        planning,
+        reminders,
+        scheduling,
+        tasks,
     )
-    assert {t.name for t in registry.list_tools()} == {
-        "create_task",
-        "get_calendar_events",
-        "get_classroom_announcements",
-        "get_classroom_assignments",
-        "get_classroom_courses",
-        "get_current_datetime",
-        "get_daily_context",
-        "get_email",
-        "get_important_emails",
-        "get_upcoming_calendar_events",
-        "get_upcoming_deadlines",
-        "get_user_profile",
-        "get_weather",
-        "list_tasks",
-        "reschedule_task",
-        "search_gmail",
-        "update_task_status",
-    }
+
+    registry = build_default_registry()
+    phase6 = (
+        *scheduling.TOOLS,
+        *calendar_write.TOOLS,
+        *documents.TOOLS,
+        *tasks.TOOLS,
+        *planning.TOOLS,
+        *reminders.TOOLS,
+        *checkin.TOOLS,
+    )
+    assert [t.name for t in registry.list_tools()] == sorted(
+        t.name for t in (*BUILTIN_TOOLS, *INTEGRATION_TOOLS, *phase6)
+    )
+    assert CORE_TOOL_NAMES <= {t.name for t in registry.list_tools()}
     for definition in registry.definitions():
         assert definition.parameters["type"] == "object"
         assert definition.parameters.get("additionalProperties") is False
     for tool in registry.list_tools():
-        assert tool.permission in (PermissionLevel.READ, PermissionLevel.WRITE)
+        # Never ADMIN; SENSITIVE only for the tools that must always ask.
+        assert tool.permission in (
+            PermissionLevel.READ,
+            PermissionLevel.WRITE,
+            PermissionLevel.SENSITIVE,
+        ), tool.name
+        if tool.permission is PermissionLevel.SENSITIVE:
+            assert tool.name in SENSITIVE_TOOL_NAMES, tool.name
+        if tool.name in SENSITIVE_TOOL_NAMES:
+            assert tool.permission is PermissionLevel.SENSITIVE, tool.name
+        if tool.name in APPROVAL_TOOL_NAMES:
+            assert tool.permission is PermissionLevel.WRITE and tool.requires_approval, tool.name
+        if tool.permission is PermissionLevel.READ:
+            assert tool.access == "read", tool.name
         assert tool.action_label
+
+
+def test_no_tool_sends_email_or_submits_assignments() -> None:
+    names = [t.name for t in build_default_registry().list_tools()]
+    assert names
+    assert [n for n in names if FORBIDDEN_TOOL_NAME.search(n)] == []
+
+
+def test_no_google_code_sends_email_or_turns_in_work() -> None:
+    import app.integrations.google as google_pkg
+    from app.integrations.google.scopes import ALLOWED_SCOPES
+
+    # Only read scopes for Gmail and Classroom; Calendar writes are limited to owned events.
+    for scope in ALLOWED_SCOPES:
+        if "gmail" in scope or "classroom" in scope:
+            assert scope.endswith(".readonly"), scope
+    forbidden = re.compile(
+        r"messages/send|drafts/send|/send\b|turnIn|modifyAttachments|gmail\.send|gmail\.compose"
+    )
+    package_dir = Path(google_pkg.__file__).parent
+    sources = sorted(package_dir.rglob("*.py"))
+    assert sources
+    for source in sources:
+        assert not forbidden.search(source.read_text(encoding="utf-8")), source.name

@@ -79,6 +79,13 @@ async def user(session: AsyncSession) -> User:
                 "email",
                 "deadline",
                 "calendar_change",
+                # Phase 6
+                "check_in",
+                "daily_report",
+                "conflict",
+                "overdue",
+                "weather",
+                "digest",
             ],
         ),
     ],

@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import Delete, Update, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -24,6 +24,7 @@ from app.models import User
 from app.models.enums import TelegramUpdateStatus
 from app.models.telegram import TelegramAccount, TelegramUpdate
 from app.telegram import handler as handler_module
+from app.telegram import webhook as webhook_module
 from app.telegram.dependencies import get_telegram_bot
 from app.telegram.errors import TelegramForbiddenError
 from app.telegram.handler import TelegramDeps
@@ -35,6 +36,7 @@ from tests.telegram_fakes import (
     STRANGER_TG_ID,
     FakeBot,
     callback_update,
+    media_update,
     message_update,
 )
 
@@ -373,6 +375,28 @@ async def test_reclaimed_plain_message_is_abandoned_not_rerun(
     assert any("send it again" in t for t in bot.texts)
 
 
+async def test_reclaimed_document_update_is_abandoned_not_rerun(
+    client: httpx.AsyncClient, factory: Factory, handler: RecordingHandler, bot: FakeBot
+) -> None:
+    """A document runs download + extraction + an agent turn: like a plain message, a
+    reclaimed one is never re-run (the import and turn may have been committed)."""
+    stale = timedelta(seconds=STALE_PROCESSING_SECONDS + 60)
+    await seed(
+        factory, ledger_row(14, status=TelegramUpdateStatus.PROCESSING, age=stale, attempts=1)
+    )
+    raw = media_update(
+        14, document={"file_id": "f1", "file_name": "routine.pdf"}, caption="/import this"
+    )
+    response = await client.post(URL, json=raw, headers=HEADERS)
+    assert response.json() == {"ok": True}
+    assert handler.calls == []
+    assert bot.sent("get_file") == [] and bot.sent("download_file") == []
+    (row,) = await ledger(factory)
+    assert row.processing_status == TelegramUpdateStatus.FAILED
+    assert row.outcome == "failed:abandoned"
+    assert any("send it again" in t for t in bot.texts)
+
+
 # --- unsupported updates ----------------------------------------------------------------------
 
 
@@ -625,3 +649,155 @@ async def test_concurrent_stale_reclaim_has_one_winner(
     (row,) = await ledger(factory)
     assert row.attempts == 2
     assert row.processing_status == TelegramUpdateStatus.PROCESSED
+
+
+# --- ledger failures after the claim ----------------------------------------------------------
+
+
+ORIGINAL_EXECUTE = AsyncSession.execute
+ORIGINAL_RATE_LIMIT = webhook_module._rate_limit_outcome
+
+
+def _restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Undo this section's patches only (``monkeypatch.undo`` would also drop the session
+    factory patched by the ``factory`` fixture)."""
+    monkeypatch.setattr(AsyncSession, "execute", ORIGINAL_EXECUTE)
+    monkeypatch.setattr(webhook_module, "_rate_limit_outcome", ORIGINAL_RATE_LIMIT)
+
+
+def _fail_ledger_writes(monkeypatch: pytest.MonkeyPatch, kinds: tuple[type, ...]) -> list[str]:
+    """Make ``AsyncSession.execute`` raise for UPDATE/DELETE statements on the ledger only;
+    returns the list of statement kinds that were refused."""
+    original = ORIGINAL_EXECUTE
+    refused: list[str] = []
+
+    async def execute(self: AsyncSession, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        table = getattr(statement, "table", None)
+        if isinstance(statement, kinds) and getattr(table, "name", None) == "telegram_updates":
+            refused.append(type(statement).__name__)
+            raise OperationalError("UPDATE", {}, ConnectionError("db down"))
+        return await original(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", execute)
+    return refused
+
+
+async def test_rate_limit_lookup_failure_releases_claim_and_is_503(
+    client: httpx.AsyncClient,
+    factory: Factory,
+    handler: RecordingHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(*_args: Any, **_kwargs: Any) -> str | None:
+        raise OperationalError("SELECT", {}, ConnectionError("db down"))
+
+    monkeypatch.setattr(webhook_module, "_rate_limit_outcome", broken)
+    with capture_logs() as logs:
+        response = await client.post(URL, json=message_update(60, "hi"), headers=HEADERS)
+    assert_envelope(response, 503, "service_unavailable")
+    assert "db down" not in response.text
+    assert handler.calls == []
+    # The claim was released, so Telegram's retry is processed normally right away.
+    assert await ledger(factory) == []
+    (event,) = [e for e in logs if e["event"] == "telegram_ledger_unavailable"]
+    assert event["error_type"] == "OperationalError"
+
+    _restore(monkeypatch)
+    retry = await client.post(URL, json=message_update(60, "hi"), headers=HEADERS)
+    assert retry.json() == {"ok": True}
+    assert handler.calls == [60]
+    (row,) = await ledger(factory)
+    assert row.processing_status == TelegramUpdateStatus.PROCESSED
+
+
+async def test_rate_limit_failure_with_unreleasable_claim_is_503_then_in_flight(
+    client: httpx.AsyncClient,
+    factory: Factory,
+    handler: RecordingHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(*_args: Any, **_kwargs: Any) -> str | None:
+        raise OperationalError("SELECT", {}, ConnectionError("db down"))
+
+    monkeypatch.setattr(webhook_module, "_rate_limit_outcome", broken)
+    refused = _fail_ledger_writes(monkeypatch, (Delete,))
+    response = await client.post(URL, json=message_update(61, "hi"), headers=HEADERS)
+    assert_envelope(response, 503, "service_unavailable")
+    assert refused == ["Delete"]
+    (row,) = await ledger(factory)
+    assert row.processing_status == TelegramUpdateStatus.PROCESSING
+
+    # Until the row goes stale, a redelivery is told the update is still in flight.
+    _restore(monkeypatch)
+    again = await client.post(URL, json=message_update(61, "hi"), headers=HEADERS)
+    assert_envelope(again, 503, "update_in_progress")
+    assert handler.calls == []
+
+
+async def test_finalize_failure_after_success_is_logged_not_raised(
+    client: httpx.AsyncClient,
+    factory: Factory,
+    handler: RecordingHandler,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refused = _fail_ledger_writes(monkeypatch, (Update,))
+    with capture_logs() as logs:
+        response = await client.post(URL, json=message_update(62, "hi"), headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert handler.calls == [62]
+    assert refused == ["Update"]
+    (event,) = [e for e in logs if e["event"] == "telegram_update_finalize_failed"]
+    assert event["error_type"] == "OperationalError"
+    assert "db down" not in repr(logs)
+    # The row stays PROCESSING: a redelivery is answered "in flight", never re-run.
+    _restore(monkeypatch)
+    (row,) = await ledger(factory)
+    assert row.processing_status == TelegramUpdateStatus.PROCESSING
+    again = await client.post(URL, json=message_update(62, "hi"), headers=HEADERS)
+    assert_envelope(again, 503, "update_in_progress")
+    assert handler.calls == [62]
+
+
+async def test_finalize_failure_after_handler_error_still_apologises(
+    client: httpx.AsyncClient,
+    factory: Factory,
+    handler: RecordingHandler,
+    bot: FakeBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler.error = RuntimeError("boom")
+    _fail_ledger_writes(monkeypatch, (Update,))
+    with capture_logs() as logs:
+        response = await client.post(URL, json=message_update(63, "hi"), headers=HEADERS)
+    assert response.status_code == 200
+    assert [c["chat_id"] for c in bot.sent()] == [OWNER_TG_ID]
+    events = [e["event"] for e in logs]
+    assert "telegram_update_finalize_failed" in events
+    _restore(monkeypatch)
+    (row,) = await ledger(factory)
+    assert row.processing_status == TelegramUpdateStatus.PROCESSING
+
+
+async def test_finish_returns_false_on_os_error(
+    factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await seed(factory, ledger_row(64, status=TelegramUpdateStatus.PROCESSING))
+    (row,) = await ledger(factory)
+
+    async def unreachable(self: AsyncSession, *_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("network unreachable")
+
+    async with factory() as s:
+        monkeypatch.setattr(AsyncSession, "execute", unreachable)
+        ok = await webhook_module._finish(
+            s, row.id, TelegramUpdateStatus.PROCESSED, "message", datetime.now(UTC)
+        )
+        _restore(monkeypatch)
+        assert ok is False
+        # Still usable after the rollback.
+        assert await webhook_module._finish(
+            s, row.id, TelegramUpdateStatus.PROCESSED, "message", datetime.now(UTC)
+        )
+    (done,) = await ledger(factory)
+    assert done.processing_status == TelegramUpdateStatus.PROCESSED

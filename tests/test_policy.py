@@ -80,7 +80,14 @@ def test_builtin_tools_under_default_autonomy() -> None:
         t.name: policy.evaluate(t, AutonomyLevel.ASK_BEFORE_ACTING).decision
         for t in registry.list_tools()
     }
-    assert set(decisions.values()) == {Decision.ALLOW}
+    # Everything runs at the default level except the tools that always ask (PLAN6 H.0:
+    # Calendar writes, fixed commitments, document imports).
+    for tool_spec in registry.list_tools():
+        always_ask = tool_spec.requires_approval or (
+            tool_spec.permission is PermissionLevel.SENSITIVE
+        )
+        expected = Decision.REQUIRE_APPROVAL if always_ask else Decision.ALLOW
+        assert decisions[tool_spec.name] is expected, tool_spec.name
     suggest = {
         t.name: policy.evaluate(t, AutonomyLevel.SUGGEST_ONLY).decision
         for t in registry.list_tools()

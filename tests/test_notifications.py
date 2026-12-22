@@ -389,6 +389,64 @@ async def test_create_race_returns_existing_row(
     assert calls["n"] == 2
 
 
+async def test_create_race_keeps_the_callers_transaction(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dedupe conflict rolls back only a savepoint: the caller's loaded objects stay
+    usable (no expiry, so no lazy load / MissingGreenlet) and its pending work survives."""
+    user = await linked_user(h.session)
+    winner = await h.service.create(draft(user, dedupe_key="race"))
+    original = NotificationService._find_by_dedupe
+    calls = {"n": 0}
+
+    async def miss_first(
+        self: NotificationService, user_id: uuid.UUID, key: str
+    ) -> Notification | None:
+        calls["n"] += 1
+        return None if calls["n"] == 1 else await original(self, user_id, key)
+
+    monkeypatch.setattr(NotificationService, "_find_by_dedupe", miss_first)
+    tg = await account(h.session, user)
+    tg.username = "pending_change"  # the caller's uncommitted work
+    pending = Notification(
+        user_id=user.id,
+        channel=NotificationChannel.TELEGRAM,
+        notification_type=NotificationType.SYSTEM,
+        title="caller",
+        message="caller",
+        status=NotificationStatus.QUEUED,
+        attempts=0,
+    )
+    h.session.add(pending)
+    for commit in (True, False):
+        calls["n"] = 0
+        loser = await h.service.create(draft(user, dedupe_key="race"), commit=commit)
+        assert loser.id == winner.id
+        assert tg.username == "pending_change"  # not expired
+        assert user.created_at is not None  # a loaded object is still readable
+    await h.session.commit()
+    assert (await account(h.session, user)).username == "pending_change"
+    titles = set(
+        (
+            await h.session.scalars(
+                select(Notification.title).where(Notification.user_id == user.id)
+            )
+        ).all()
+    )
+    assert titles == {"caller", winner.title}
+
+
+async def test_create_without_commit_is_flushed_only(h: Harness) -> None:
+    if h.session.get_bind().dialect.name != "postgresql":
+        # pysqlite autocommits around a SAVEPOINT that opens the transaction.
+        pytest.skip("needs real savepoints")
+    user = await linked_user(h.session)
+    row = await h.service.create(draft(user, dedupe_key="later"), commit=False)
+    assert row.id is not None and row.status is NotificationStatus.QUEUED
+    await h.session.rollback()
+    assert await h.session.scalar(select(func.count()).select_from(Notification)) == 0
+
+
 async def test_sent_row_is_never_resent(h: Harness) -> None:
     user = await linked_user(h.session)
     row = await h.service.notify(draft(user))

@@ -13,6 +13,25 @@ from sqlalchemy import (
 import app.models  # noqa: F401  (registers every table)
 from app.database.base import Base
 
+# Phase 6 (revision 3c87e5412575)
+PHASE6_TABLES = {
+    "document_imports",
+    "document_import_items",
+    "class_routines",
+    "class_slots",
+    "schedule_items",
+    "task_dependencies",
+    "planning_preferences",
+    "reminder_preferences",
+    "plan_blocks",
+    "reminders",
+    "automation_ticks",
+    "automation_jobs",
+    "automation_runs",
+    "external_changes",
+    "daily_reports",
+}
+
 EXPECTED_TABLES = {
     "users",
     "user_profiles",
@@ -37,10 +56,10 @@ EXPECTED_TABLES = {
     "external_records",
     "extracted_deadlines",
     "weather_cache",
-}
+} | PHASE6_TABLES
 
 # Tables without an updated_at column (append-only rows).
-APPEND_ONLY_TABLES = {"messages", "telegram_link_codes", "oauth_states"}
+APPEND_ONLY_TABLES = {"messages", "telegram_link_codes", "oauth_states", "task_dependencies"}
 
 EXPECTED_INDEXES = {
     "users": {"uq_users_email_lower"},
@@ -52,7 +71,11 @@ EXPECTED_INDEXES = {
         "ix_tasks_user_id_due_at",
         "ix_tasks_user_id_scheduled_start_at",
         "ix_tasks_user_id_status",
+        "ix_tasks_user_id_kind",
+        "ix_tasks_schedule_item_id",
+        "ix_tasks_external_record_id",
     },
+    "schedules": {"ix_schedules_user_id_needs_regeneration"},
     "agent_activities": {
         "ix_agent_activities_conversation_id",
         "ix_agent_activities_task_id",
@@ -63,6 +86,7 @@ EXPECTED_INDEXES = {
         "ix_calendar_events_integration_id",
         "ix_calendar_events_task_id",
         "ix_calendar_events_user_id_starts_at",
+        "ix_calendar_events_user_id_nexus_key",
     },
     "conversations": {"ix_conversations_user_id_last_message_at"},
     "messages": set(),
@@ -76,6 +100,7 @@ EXPECTED_INDEXES = {
     "notifications": {
         "ix_notifications_status_next_attempt_at",
         "ix_notifications_user_id_created_at",
+        "ix_notifications_user_id_provider_message_id",
     },
     "oauth_states": {"ix_oauth_states_user_id_created_at"},
     "integration_sync_states": {"ix_integration_sync_states_user_id"},
@@ -90,6 +115,59 @@ EXPECTED_INDEXES = {
         "ix_extracted_deadlines_user_id_due_at",
     },
     "weather_cache": set(),
+    # Phase 6
+    "document_imports": {
+        "ix_document_imports_conversation_id",
+        "ix_document_imports_user_id_created_at",
+    },
+    "document_import_items": {"ix_document_import_items_user_id"},
+    "class_routines": {"ix_class_routines_source_import_id", "ix_class_routines_user_id_status"},
+    "class_slots": {"ix_class_slots_user_id_weekday"},
+    "schedule_items": {
+        "ix_schedule_items_calendar_event_id",
+        "ix_schedule_items_source_import_id",
+        "ix_schedule_items_user_id_kind_status",
+        "ix_schedule_items_user_id_starts_at",
+    },
+    "task_dependencies": {
+        "ix_task_dependencies_depends_on_task_id",
+        "ix_task_dependencies_user_id",
+    },
+    "planning_preferences": set(),
+    "reminder_preferences": set(),
+    "plan_blocks": {
+        "ix_plan_blocks_plan_id_position",
+        "ix_plan_blocks_schedule_item_id",
+        "ix_plan_blocks_task_id",
+        "ix_plan_blocks_user_id_starts_at",
+    },
+    "reminders": {
+        "ix_reminders_calendar_event_id",
+        "ix_reminders_class_slot_id",
+        "ix_reminders_notification_id",
+        "ix_reminders_schedule_item_id",
+        "ix_reminders_status_remind_at",
+        "ix_reminders_task_id",
+        "ix_reminders_user_id_remind_at",
+    },
+    "automation_ticks": {"ix_automation_ticks_started_at"},
+    "automation_jobs": {"ix_automation_jobs_enabled_next_run_at"},
+    "automation_runs": {
+        "ix_automation_runs_job_id_started_at",
+        "ix_automation_runs_status_started_at",
+        "ix_automation_runs_tick_id",
+        "ix_automation_runs_user_id_started_at",
+    },
+    "external_changes": {
+        "ix_external_changes_notification_id",
+        "ix_external_changes_user_id_notify_status",
+        "ix_external_changes_user_id_observed_at",
+    },
+    "daily_reports": {
+        "ix_daily_reports_notification_id",
+        "ix_daily_reports_plan_id",
+        "ix_daily_reports_user_id_report_date",
+    },
 }
 
 EXPECTED_UNIQUES = {
@@ -97,7 +175,11 @@ EXPECTED_UNIQUES = {
     "projects": {"uq_projects_user_id_source_external_id"},
     "schedules": {"uq_schedules_user_id_plan_date"},
     "user_profiles": {"uq_user_profiles_user_id"},
-    "tasks": {"uq_tasks_user_id_source_external_id"},
+    "tasks": {
+        "uq_tasks_user_id_source_external_id",
+        "uq_tasks_user_id_dedupe_key",
+        "uq_tasks_recurrence_parent_id_occurrence_date",
+    },
     "calendar_events": {"uq_calendar_events_user_id_source_external_id"},
     "messages": {"uq_messages_conversation_id_sequence"},
     "conversations": set(),
@@ -114,12 +196,32 @@ EXPECTED_UNIQUES = {
     "external_records": {"uq_external_records_user_id_source_record_type_external_id"},
     "extracted_deadlines": {"uq_extracted_deadlines_user_id_source_source_external_id_extractor"},
     "weather_cache": {"uq_weather_cache_cache_key"},
+    # Phase 6
+    "document_imports": {"uq_document_imports_user_id_content_sha256"},
+    "document_import_items": {"uq_document_import_items_import_id_position"},
+    "class_routines": set(),
+    "class_slots": {"uq_class_slots_routine_id_dedupe_key"},
+    "schedule_items": {"uq_schedule_items_user_id_dedupe_key"},
+    "task_dependencies": {"uq_task_dependencies_task_id_depends_on_task_id"},
+    "planning_preferences": {"uq_planning_preferences_user_id"},
+    "reminder_preferences": {"uq_reminder_preferences_user_id_kind"},
+    "plan_blocks": {"uq_plan_blocks_plan_id_kind_task_id_starts_at"},
+    "reminders": {"uq_reminders_user_id_dedupe_key"},
+    "automation_ticks": {"uq_automation_ticks_trigger_external_execution_id"},
+    "automation_jobs": {"uq_automation_jobs_user_id_job_type"},
+    "automation_runs": set(),
+    "external_changes": {"uq_external_changes_user_id_entity_key_change_kind_fingerprint"},
+    "daily_reports": {"uq_daily_reports_user_id_report_date"},
 }
 
 EXPECTED_CHECKS = {
     "integrations": {"ck_integrations_integration_provider", "ck_integrations_integration_status"},
     "projects": {"ck_projects_project_source", "ck_projects_project_status"},
-    "schedules": {"ck_schedules_schedule_status"},
+    "schedules": {
+        "ck_schedules_schedule_status",
+        "ck_schedules_revision_non_negative",
+        "ck_schedules_capacity_override_range",
+    },
     "user_profiles": {"ck_user_profiles_autonomy_level", "ck_user_profiles_workday_order"},
     "tasks": {
         "ck_tasks_estimated_minutes_positive",
@@ -127,6 +229,12 @@ EXPECTED_CHECKS = {
         "ck_tasks_task_priority",
         "ck_tasks_task_source",
         "ck_tasks_task_status",
+        "ck_tasks_task_kind",
+        "ck_tasks_task_category",
+        "ck_tasks_progress_percent_range",
+        "ck_tasks_spent_minutes_non_negative",
+        "ck_tasks_reschedule_count_non_negative",
+        "ck_tasks_template_has_rule",
     },
     "agent_activities": {
         "ck_agent_activities_activity_type",
@@ -164,6 +272,102 @@ EXPECTED_CHECKS = {
         "ck_extracted_deadlines_deadline_verification",
     },
     "weather_cache": set(),
+    # Phase 6
+    "document_imports": {
+        "ck_document_imports_date_order",
+        "ck_document_imports_document_import_status",
+        "ck_document_imports_document_kind_hint",
+        "ck_document_imports_extractor_values",
+        "ck_document_imports_revision_non_negative",
+    },
+    "document_import_items": {
+        "ck_document_import_items_confidence_range",
+        "ck_document_import_items_import_item_status",
+        "ck_document_import_items_import_item_type",
+        "ck_document_import_items_position_positive",
+        "ck_document_import_items_weekday_range",
+    },
+    "class_routines": {"ck_class_routines_routine_status", "ck_class_routines_term_order"},
+    "class_slots": {
+        "ck_class_slots_class_slot_type",
+        "ck_class_slots_time_order",
+        "ck_class_slots_weekday_range",
+    },
+    "schedule_items": {
+        "ck_schedule_items_confidence_range",
+        "ck_schedule_items_item_verification",
+        "ck_schedule_items_schedule_item_kind",
+        "ck_schedule_items_schedule_item_source",
+        "ck_schedule_items_schedule_item_status",
+        "ck_schedule_items_time_order",
+        "ck_schedule_items_unknown_time_has_no_end",
+    },
+    "task_dependencies": {"ck_task_dependencies_not_self"},
+    "planning_preferences": {
+        "ck_planning_preferences_break_minutes_range",
+        "ck_planning_preferences_buffer_minutes_range",
+        "ck_planning_preferences_default_task_minutes_range",
+        "ck_planning_preferences_exam_prep_lead_days_range",
+        "ck_planning_preferences_exam_prep_minutes_range",
+        "ck_planning_preferences_focus_window_order",
+        "ck_planning_preferences_horizon_range",
+        "ck_planning_preferences_max_block_minutes_range",
+        "ck_planning_preferences_max_continuous_focus_range",
+        "ck_planning_preferences_max_focus_per_day_range",
+        "ck_planning_preferences_max_proactive_range",
+        "ck_planning_preferences_max_task_per_day_range",
+        "ck_planning_preferences_max_utilization_range",
+        "ck_planning_preferences_min_block_minutes_range",
+        "ck_planning_preferences_monitoring_min_importance",
+        "ck_planning_preferences_revision_non_negative",
+    },
+    "reminder_preferences": {"ck_reminder_preferences_reminder_kind"},
+    "plan_blocks": {
+        "ck_plan_blocks_actual_minutes_non_negative",
+        "ck_plan_blocks_move_count_non_negative",
+        "ck_plan_blocks_plan_block_kind",
+        "ck_plan_blocks_plan_block_source",
+        "ck_plan_blocks_plan_block_status",
+        "ck_plan_blocks_planned_minutes_non_negative",
+        "ck_plan_blocks_task_required",
+        "ck_plan_blocks_time_order",
+    },
+    "reminders": {
+        "ck_reminders_anchor_values",
+        "ck_reminders_offset_minutes_range",
+        "ck_reminders_reminder_delivery",
+        "ck_reminders_reminder_kind",
+        "ck_reminders_reminder_origin",
+        "ck_reminders_reminder_status",
+        "ck_reminders_reminder_target_type",
+        "ck_reminders_target_matches_type",
+    },
+    "automation_ticks": {
+        "ck_automation_ticks_automation_trigger",
+        "ck_automation_ticks_status_values",
+    },
+    "automation_jobs": {
+        "ck_automation_jobs_automation_job_type",
+        "ck_automation_jobs_automation_last_status",
+        "ck_automation_jobs_consecutive_failures_non_negative",
+    },
+    "automation_runs": {
+        "ck_automation_runs_attempt_positive",
+        "ck_automation_runs_automation_job_type",
+        "ck_automation_runs_automation_run_status",
+        "ck_automation_runs_automation_trigger",
+        "ck_automation_runs_items_non_negative",
+    },
+    "external_changes": {
+        "ck_external_changes_change_importance",
+        "ck_external_changes_change_kind",
+        "ck_external_changes_change_notify_status",
+        "ck_external_changes_change_source",
+    },
+    "daily_reports": {
+        "ck_daily_reports_counts_non_negative",
+        "ck_daily_reports_daily_report_status",
+    },
 }
 
 # (table, column) -> (referred table, ON DELETE)
@@ -197,6 +401,45 @@ EXPECTED_FKS = {
     ("extracted_deadlines", "user_id"): ("users", "CASCADE"),
     ("extracted_deadlines", "external_record_id"): ("external_records", "CASCADE"),
     ("extracted_deadlines", "calendar_event_id"): ("calendar_events", "CASCADE"),
+    # Phase 6
+    ("tasks", "schedule_item_id"): ("schedule_items", "SET NULL"),
+    ("tasks", "external_record_id"): ("external_records", "SET NULL"),
+    ("tasks", "recurrence_parent_id"): ("tasks", "SET NULL"),
+    ("document_imports", "user_id"): ("users", "CASCADE"),
+    ("document_imports", "conversation_id"): ("conversations", "SET NULL"),
+    ("document_import_items", "import_id"): ("document_imports", "CASCADE"),
+    ("document_import_items", "user_id"): ("users", "CASCADE"),
+    ("class_routines", "user_id"): ("users", "CASCADE"),
+    ("class_routines", "source_import_id"): ("document_imports", "SET NULL"),
+    ("class_slots", "routine_id"): ("class_routines", "CASCADE"),
+    ("class_slots", "user_id"): ("users", "CASCADE"),
+    ("schedule_items", "user_id"): ("users", "CASCADE"),
+    ("schedule_items", "source_import_id"): ("document_imports", "SET NULL"),
+    ("schedule_items", "calendar_event_id"): ("calendar_events", "SET NULL"),
+    ("task_dependencies", "user_id"): ("users", "CASCADE"),
+    ("task_dependencies", "task_id"): ("tasks", "CASCADE"),
+    ("task_dependencies", "depends_on_task_id"): ("tasks", "CASCADE"),
+    ("planning_preferences", "user_id"): ("users", "CASCADE"),
+    ("reminder_preferences", "user_id"): ("users", "CASCADE"),
+    ("plan_blocks", "user_id"): ("users", "CASCADE"),
+    ("plan_blocks", "plan_id"): ("schedules", "CASCADE"),
+    ("plan_blocks", "task_id"): ("tasks", "CASCADE"),
+    ("plan_blocks", "schedule_item_id"): ("schedule_items", "SET NULL"),
+    ("reminders", "user_id"): ("users", "CASCADE"),
+    ("reminders", "task_id"): ("tasks", "CASCADE"),
+    ("reminders", "schedule_item_id"): ("schedule_items", "CASCADE"),
+    ("reminders", "class_slot_id"): ("class_slots", "CASCADE"),
+    ("reminders", "calendar_event_id"): ("calendar_events", "CASCADE"),
+    ("reminders", "notification_id"): ("notifications", "SET NULL"),
+    ("automation_jobs", "user_id"): ("users", "CASCADE"),
+    ("automation_runs", "job_id"): ("automation_jobs", "CASCADE"),
+    ("automation_runs", "user_id"): ("users", "CASCADE"),
+    ("automation_runs", "tick_id"): ("automation_ticks", "SET NULL"),
+    ("external_changes", "user_id"): ("users", "CASCADE"),
+    ("external_changes", "notification_id"): ("notifications", "SET NULL"),
+    ("daily_reports", "user_id"): ("users", "CASCADE"),
+    ("daily_reports", "plan_id"): ("schedules", "SET NULL"),
+    ("daily_reports", "notification_id"): ("notifications", "SET NULL"),
 }
 
 
@@ -317,7 +560,16 @@ def test_approval_status_index_columns() -> None:
         (
             "agent_activities",
             "activity_type",
-            {"chat_turn", "tool_execution", "approval_request", "approval_resolution"},
+            {
+                "chat_turn",
+                "tool_execution",
+                "approval_request",
+                "approval_resolution",
+                "document_import",
+                "reminder_delivery",
+                "automation_run",
+                "plan_generation",
+            },
         ),
     ],
 )
@@ -376,6 +628,12 @@ def test_telegram_replaces_whatsapp(table_name: str, column: str) -> None:
                 "email",
                 "deadline",
                 "calendar_change",
+                "check_in",
+                "daily_report",
+                "conflict",
+                "overdue",
+                "weather",
+                "digest",
             },
         ),
     ],

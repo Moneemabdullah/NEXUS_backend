@@ -84,7 +84,10 @@ async def test_tools_lists_builtin_tools_with_schemas(factory: Factory) -> None:
         response = await c.get(TOOLS, headers=ALICE)
     assert response.status_code == 200
     tools = response.json()
-    assert [t["name"] for t in tools] == [
+    names = [t["name"] for t in tools]
+    assert names == sorted(names)
+    # Phase 1-5 tools; Phase 6 modules register more (see tests/test_tool_registry.py).
+    assert set(names) >= {
         "create_task",
         "get_calendar_events",
         "get_classroom_announcements",
@@ -102,7 +105,7 @@ async def test_tools_lists_builtin_tools_with_schemas(factory: Factory) -> None:
         "reschedule_task",
         "search_gmail",
         "update_task_status",
-    ]
+    }
     by_name = {t["name"]: t for t in tools}
     create = by_name["create_task"]
     assert create["permission"] == "write" and create["access"] == "write"
@@ -167,14 +170,19 @@ async def test_activity_filters_and_pagination(
 
     by_tool = (await query(tool_name="create_task", status="succeeded")).json()
     (item,) = by_tool["items"]
-    assert item["input"] == {
+    # The recorded input is the validated arguments, defaults included (Phase 6 added
+    # more optional fields to create_task, so check the stable core only).
+    assert {
+        key: item["input"][key]
+        for key in ("title", "description", "priority", "due_at", "estimated_minutes")
+    } == {
         "title": "A",
         "description": None,
         "priority": "medium",
         "due_at": None,
         "estimated_minutes": None,
-        "project_id": None,
     }
+    assert item["input"]["project_id"] is None and item["input"]["depends_on"] == []
 
     paged = (await query(limit=2, offset=4)).json()
     assert paged["total"] == 5 and len(paged["items"]) == 1
