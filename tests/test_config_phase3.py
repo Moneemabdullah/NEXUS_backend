@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings
-from app.main import create_app
+from app.factory import create_app
 from tests.conftest import make_settings
 
 
@@ -171,3 +171,25 @@ def test_app_module_imports_without_groq_key() -> None:
     import app.main
 
     assert app.main.app is not None
+
+
+def test_entrypoint_module_reexports_factory() -> None:
+    """``app.main:app`` (Vercel/uvicorn) stays the entrypoint; the factory lives in app.factory."""
+    import json
+    from pathlib import Path
+
+    import app.factory
+    import app.main
+
+    assert app.main.create_app is app.factory.create_app
+    repo = Path(__file__).resolve().parent.parent
+    functions = json.loads((repo / "vercel.json").read_text())["functions"]
+    for entry in functions:
+        assert (repo / entry).is_file(), entry
+
+
+def test_tests_never_read_the_dotenv_file() -> None:
+    """conftest disables the implicit .env so a bad local value cannot break the suite."""
+    from app.core.config import Settings
+
+    assert Settings.model_config.get("env_file") is None

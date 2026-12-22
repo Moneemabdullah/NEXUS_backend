@@ -253,7 +253,7 @@ def build_api(
     from app.agent.dependencies import get_tool_registry
     from app.ai.dependencies import get_llm_provider
     from app.core.config import Settings
-    from app.main import create_app
+    from app.factory import create_app
 
     values: dict[str, Any] = {
         "environment": "test",

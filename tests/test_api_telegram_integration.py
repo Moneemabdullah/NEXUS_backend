@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 import app.api.v1.telegram_integration as router_module
 import app.database.session as session_module
 import app.telegram.linking as linking_module
-from app.api.v1.telegram_integration import router as telegram_router
 from app.core.config import Settings
 from app.models import TelegramLinkCode, User
 from app.telegram.dependencies import get_telegram_bot
@@ -68,9 +67,6 @@ def bot() -> FakeBot:
 
 def make_app(bot: FakeBot, **overrides: Any) -> FastAPI:
     application = build_api(**overrides)
-    mounted = {getattr(r, "path", "") for r in application.routes}
-    if f"{BASE}/status" not in mounted:
-        application.include_router(telegram_router, prefix="/api/v1")
     application.dependency_overrides[get_telegram_bot] = lambda: bot
     return application
 

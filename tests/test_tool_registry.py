@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.tools.base import PermissionLevel, ToolContext, ToolSpec
 from app.agent.tools.builtin import BUILTIN_TOOLS, build_default_registry
+from app.agent.tools.integrations import INTEGRATION_TOOLS
 from app.agent.tools.registry import ArgumentValidationError, ToolRegistry, ToolRegistryError
 
 
@@ -131,13 +132,26 @@ def test_extra_fields_forbidden() -> None:
 
 def test_default_registry_has_builtin_tools() -> None:
     registry = build_default_registry()
-    assert [t.name for t in registry.list_tools()] == sorted(t.name for t in BUILTIN_TOOLS)
+    assert [t.name for t in registry.list_tools()] == sorted(
+        t.name for t in (*BUILTIN_TOOLS, *INTEGRATION_TOOLS)
+    )
     assert {t.name for t in registry.list_tools()} == {
         "create_task",
+        "get_calendar_events",
+        "get_classroom_announcements",
+        "get_classroom_assignments",
+        "get_classroom_courses",
         "get_current_datetime",
+        "get_daily_context",
+        "get_email",
+        "get_important_emails",
+        "get_upcoming_calendar_events",
+        "get_upcoming_deadlines",
         "get_user_profile",
+        "get_weather",
         "list_tasks",
         "reschedule_task",
+        "search_gmail",
         "update_task_status",
     }
     for definition in registry.definitions():

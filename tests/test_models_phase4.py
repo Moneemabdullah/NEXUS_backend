@@ -74,6 +74,11 @@ async def user(session: AsyncSession) -> User:
                 "agent_result",
                 "approval_request",
                 "approval_result",
+                # Phase 5
+                "assignment",
+                "email",
+                "deadline",
+                "calendar_change",
             ],
         ),
     ],

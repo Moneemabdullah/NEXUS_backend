@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.database.session as session_module
 from app.database import DbSession
-from app.main import create_app
+from app.factory import create_app
 from tests.conftest import client_for, make_settings
 
 

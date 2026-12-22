@@ -80,7 +80,7 @@ def _as_utc(value: str | None) -> datetime | None:
 
 def test_default_registry_has_the_builtin_tools() -> None:
     registry = build_default_registry()
-    assert [t.name for t in registry.list_tools()] == sorted(t.name for t in BUILTIN_TOOLS)
+    assert {t.name for t in BUILTIN_TOOLS} <= {t.name for t in registry.list_tools()}
     assert {t.name for t in BUILTIN_TOOLS} == {
         "get_current_datetime",
         "get_user_profile",

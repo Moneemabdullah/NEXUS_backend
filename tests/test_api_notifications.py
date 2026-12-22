@@ -10,7 +10,6 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.database.session as session_module
-from app.api.v1.notifications import router as notifications_router
 from app.models import (
     Notification,
     NotificationChannel,
@@ -46,9 +45,6 @@ def bot() -> FakeBot:
 @pytest.fixture
 def application(bot: FakeBot) -> FastAPI:
     application = build_api()
-    # Until the lead mounts the router in app/api/v1/__init__.py, include it here.
-    if not any(getattr(r, "path", "").startswith(URL) for r in application.routes):
-        application.include_router(notifications_router, prefix="/api/v1")
     application.dependency_overrides[get_telegram_bot] = lambda: bot
     return application
 

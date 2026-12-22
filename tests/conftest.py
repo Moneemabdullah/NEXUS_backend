@@ -1,10 +1,13 @@
 """Shared fixtures: apps are built from explicit Settings so tests ignore the developer's .env."""
 
+import logging
 import os
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
+import structlog
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, text
@@ -16,10 +19,17 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool, StaticPool
+from structlog._config import BoundLoggerLazyProxy
 
 from app.core.config import Settings, get_settings
 from app.database.engine import dispose_engine
-from app.main import create_app
+from app.factory import create_app
+
+# Tests never read the developer's .env: a bad local value (e.g. an invalid WEATHER_TIMEZONE)
+# must not break the suite, and real secrets must never reach a test. This covers every
+# implicit Settings() too (get_settings(), the lazy engine, `import app.main`). Tests that need
+# a dotenv file pass `_env_file=` explicitly, which still works.
+Settings.model_config["env_file"] = None
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -83,6 +93,14 @@ ISOLATED_ENV_VARS = (
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_WEBHOOK_SECRET",
     "TELEGRAM_WEBHOOK_URL",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GOOGLE_REDIRECT_URI",
+    "GOOGLE_TOKEN_ENCRYPTION_KEY",
+    "GOOGLE_OAUTH_RETURN_URL",
+    "GOOGLE_ALLOWED_ACCOUNT_EMAILS",
+    "WEATHER_DEFAULT_LOCATION",
+    "WEATHER_TIMEZONE",
 )
 
 
@@ -100,6 +118,40 @@ async def _isolate_database_state(monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     yield
     get_settings.cache_clear()
     await dispose_engine()
+
+
+# --- logging isolation -----------------------------------------------------------------------
+
+_APP_STDLIB_LOGGERS = ("httpx", "httpcore")
+
+
+def _reset_structlog() -> None:
+    """Return structlog to its defaults and drop loggers cached under an app's config.
+
+    ``create_app`` -> ``configure_logging`` installs a WARNING-level filtering wrapper class and
+    ``cache_logger_on_first_use=True``. Both are process-global, so without a reset they leak
+    into later tests: a test logger built with ``structlog.wrap_logger(...)`` inherits the
+    filtering wrapper (info events vanish), and module-level ``get_logger()`` proxies that were
+    used once stay bound to stale processors, so ``capture_logs`` never sees their events.
+    """
+    structlog.reset_defaults()
+    for name, module in list(sys.modules.items()):
+        if module is None or not (name == "app" or name.startswith("app.")):
+            continue
+        for value in list(vars(module).values()):
+            # A cached proxy stores its assembled logger as an instance-level ``bind``.
+            if isinstance(value, BoundLoggerLazyProxy) and "bind" in vars(value):
+                del value.bind
+
+
+@pytest.fixture(autouse=True)
+def _isolate_logging_config() -> Iterator[None]:
+    levels = {name: logging.getLogger(name).level for name in _APP_STDLIB_LOGGERS}
+    _reset_structlog()
+    yield
+    _reset_structlog()
+    for name, level in levels.items():
+        logging.getLogger(name).setLevel(level)
 
 
 # --- Phase 3: database sessions for agent/tool tests ----------------------------------------

@@ -31,10 +31,16 @@ EXPECTED_TABLES = {
     "telegram_link_codes",
     "telegram_updates",
     "notifications",
+    # Phase 5
+    "oauth_states",
+    "integration_sync_states",
+    "external_records",
+    "extracted_deadlines",
+    "weather_cache",
 }
 
 # Tables without an updated_at column (append-only rows).
-APPEND_ONLY_TABLES = {"messages", "telegram_link_codes"}
+APPEND_ONLY_TABLES = {"messages", "telegram_link_codes", "oauth_states"}
 
 EXPECTED_INDEXES = {
     "users": {"uq_users_email_lower"},
@@ -71,6 +77,19 @@ EXPECTED_INDEXES = {
         "ix_notifications_status_next_attempt_at",
         "ix_notifications_user_id_created_at",
     },
+    "oauth_states": {"ix_oauth_states_user_id_created_at"},
+    "integration_sync_states": {"ix_integration_sync_states_user_id"},
+    "external_records": {
+        "ix_external_records_integration_id",
+        "ix_external_records_user_type_due",
+        "ix_external_records_user_type_occurs",
+    },
+    "extracted_deadlines": {
+        "ix_extracted_deadlines_calendar_event_id",
+        "ix_extracted_deadlines_external_record_id",
+        "ix_extracted_deadlines_user_id_due_at",
+    },
+    "weather_cache": set(),
 }
 
 EXPECTED_UNIQUES = {
@@ -90,6 +109,11 @@ EXPECTED_UNIQUES = {
     "telegram_link_codes": {"uq_telegram_link_codes_code_hash"},
     "telegram_updates": {"uq_telegram_updates_telegram_update_id"},
     "notifications": {"uq_notifications_user_id_dedupe_key"},
+    "oauth_states": {"uq_oauth_states_state_hash"},
+    "integration_sync_states": {"uq_integration_sync_states_integration_id_resource"},
+    "external_records": {"uq_external_records_user_id_source_record_type_external_id"},
+    "extracted_deadlines": {"uq_extracted_deadlines_user_id_source_source_external_id_extractor"},
+    "weather_cache": {"uq_weather_cache_cache_key"},
 }
 
 EXPECTED_CHECKS = {
@@ -110,6 +134,7 @@ EXPECTED_CHECKS = {
     },
     "calendar_events": {
         "ck_calendar_events_calendar_event_source",
+        "ck_calendar_events_event_category",
         "ck_calendar_events_time_order",
     },
     "conversations": {
@@ -126,6 +151,19 @@ EXPECTED_CHECKS = {
         "ck_notifications_notification_status",
         "ck_notifications_notification_type",
     },
+    "oauth_states": {"ck_oauth_states_oauth_state_provider"},
+    "integration_sync_states": set(),
+    "external_records": {
+        "ck_external_records_external_record_source",
+        "ck_external_records_external_record_type",
+    },
+    "extracted_deadlines": {
+        "ck_extracted_deadlines_confidence_range",
+        "ck_extracted_deadlines_deadline_source",
+        "ck_extracted_deadlines_deadline_status",
+        "ck_extracted_deadlines_deadline_verification",
+    },
+    "weather_cache": set(),
 }
 
 # (table, column) -> (referred table, ON DELETE)
@@ -151,6 +189,14 @@ EXPECTED_FKS = {
     ("telegram_accounts", "conversation_id"): ("conversations", "SET NULL"),
     ("telegram_link_codes", "user_id"): ("users", "CASCADE"),
     ("notifications", "user_id"): ("users", "CASCADE"),
+    ("oauth_states", "user_id"): ("users", "CASCADE"),
+    ("integration_sync_states", "integration_id"): ("integrations", "CASCADE"),
+    ("integration_sync_states", "user_id"): ("users", "CASCADE"),
+    ("external_records", "user_id"): ("users", "CASCADE"),
+    ("external_records", "integration_id"): ("integrations", "SET NULL"),
+    ("extracted_deadlines", "user_id"): ("users", "CASCADE"),
+    ("extracted_deadlines", "external_record_id"): ("external_records", "CASCADE"),
+    ("extracted_deadlines", "calendar_event_id"): ("calendar_events", "CASCADE"),
 }
 
 
@@ -326,6 +372,10 @@ def test_telegram_replaces_whatsapp(table_name: str, column: str) -> None:
                 "agent_result",
                 "approval_request",
                 "approval_result",
+                "assignment",
+                "email",
+                "deadline",
+                "calendar_change",
             },
         ),
     ],

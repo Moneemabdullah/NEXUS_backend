@@ -11,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.database.session as session_module
+from app.agent.tools.integrations import MULTI_SOURCE_TIMEOUT_SECONDS
 from app.models import ApprovalRequest, ApprovalStatus, Task, User
 from tests.fakes import (
     ALICE,
@@ -85,10 +86,21 @@ async def test_tools_lists_builtin_tools_with_schemas(factory: Factory) -> None:
     tools = response.json()
     assert [t["name"] for t in tools] == [
         "create_task",
+        "get_calendar_events",
+        "get_classroom_announcements",
+        "get_classroom_assignments",
+        "get_classroom_courses",
         "get_current_datetime",
+        "get_daily_context",
+        "get_email",
+        "get_important_emails",
+        "get_upcoming_calendar_events",
+        "get_upcoming_deadlines",
         "get_user_profile",
+        "get_weather",
         "list_tasks",
         "reschedule_task",
+        "search_gmail",
         "update_task_status",
     ]
     by_name = {t["name"]: t for t in tools}
@@ -101,6 +113,10 @@ async def test_tools_lists_builtin_tools_with_schemas(factory: Factory) -> None:
     assert create["parameters"]["additionalProperties"] is False
     assert by_name["get_current_datetime"]["timeout_seconds"] == 2
     assert by_name["list_tasks"]["permission"] == "read"
+    upcoming = by_name["get_upcoming_deadlines"]
+    assert upcoming["permission"] == "read" and upcoming["requires_approval"] is False
+    assert upcoming["timeout_seconds"] == MULTI_SOURCE_TIMEOUT_SECONDS
+    assert upcoming["parameters"]["additionalProperties"] is False
 
 
 async def test_tools_hides_admin_and_flags_sensitive(client: httpx.AsyncClient) -> None:

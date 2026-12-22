@@ -10,7 +10,7 @@ import app.database.engine as engine_module
 from app.database import DatabaseConfigError, get_engine, get_session_factory
 from app.database.engine import build_engine, dispose_engine
 from app.database.url import redact, to_sqlalchemy_url
-from app.main import create_app
+from app.factory import create_app
 from tests.conftest import client_for, make_settings
 
 PASSWORD = "s3cr3t-Pa55"  # noqa: S105  (fake)

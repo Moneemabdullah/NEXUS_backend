@@ -20,7 +20,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 import app.database.session as session_module
-from app.api.v1.telegram_webhook import router as webhook_router
 from app.models import User
 from app.models.enums import TelegramUpdateStatus
 from app.models.telegram import TelegramAccount, TelegramUpdate
@@ -88,9 +87,6 @@ def make_app(bot: FakeBot, **overrides: Any) -> FastAPI:
     values: dict[str, Any] = {"telegram_webhook_secret": SECRET, "dev_auth_enabled": False}
     values.update(overrides)
     application = build_api(provider=FakeProvider(), **values)
-    paths = {getattr(route, "path", None) for route in application.routes}
-    if URL not in paths:  # mounted by app/api/v1/__init__.py once the lead wires it in
-        application.include_router(webhook_router, prefix="/api/v1")
     application.dependency_overrides[get_telegram_bot] = lambda: bot
     return application
 

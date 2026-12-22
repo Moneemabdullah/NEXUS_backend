@@ -89,3 +89,29 @@ def test_builtin_tools_under_default_autonomy() -> None:
     assert suggest["update_task_status"] is Decision.REQUIRE_APPROVAL
     assert suggest["reschedule_task"] is Decision.REQUIRE_APPROVAL
     assert suggest["list_tasks"] is Decision.ALLOW
+    # The read-only integration tools never need approval.
+    for name in ("get_upcoming_deadlines", "search_gmail", "get_email", "get_weather"):
+        assert suggest[name] is Decision.ALLOW
+
+
+def test_write_after_untrusted_content_requires_approval_by_default() -> None:
+    decision = policy.evaluate(
+        tool(PermissionLevel.WRITE), AutonomyLevel.ASK_BEFORE_ACTING, untrusted_content=True
+    )
+    assert decision.decision is Decision.REQUIRE_APPROVAL
+
+
+@pytest.mark.parametrize(
+    ("autonomy", "permission", "expected"),
+    [
+        (AutonomyLevel.AUTONOMOUS, PermissionLevel.WRITE, Decision.REQUIRE_APPROVAL),
+        (AutonomyLevel.SUGGEST_ONLY, PermissionLevel.WRITE, Decision.REQUIRE_APPROVAL),
+        (AutonomyLevel.ASK_BEFORE_ACTING, PermissionLevel.READ, Decision.ALLOW),
+        (AutonomyLevel.AUTONOMOUS, PermissionLevel.ADMIN, Decision.DENY),
+    ],
+)
+def test_untrusted_content_gates_writes_at_every_autonomy(
+    autonomy: AutonomyLevel, permission: PermissionLevel, expected: Decision
+) -> None:
+    decision = policy.evaluate(tool(permission), autonomy, untrusted_content=True)
+    assert decision.decision is expected

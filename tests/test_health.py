@@ -41,7 +41,7 @@ async def test_health_uses_settings_passed_to_factory() -> None:
     from httpx import ASGITransport, AsyncClient
 
     from app.core.config import Settings
-    from app.main import create_app
+    from app.factory import create_app
 
     application = create_app(Settings(_env_file=None, environment="preview", app_name="NEXUS-X"))
     async with AsyncClient(transport=ASGITransport(app=application), base_url="http://t") as client:

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import app.database.session as db_session_module
 from app.core.auth import DEV_USER_HEADER, CurrentUser
-from app.main import create_app
+from app.factory import create_app
 from app.models import User
 from tests.conftest import client_for, make_settings
 
