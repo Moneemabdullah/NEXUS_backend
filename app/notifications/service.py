@@ -2,8 +2,9 @@
 
 Serverless-friendly: there are no background workers, threads or in-memory queues. Delivery
 happens inside the calling request and is bounded (at most ``_MAX_INLINE_RETRIES`` short
-inline retries). Anything not delivered stays QUEUED with ``next_attempt_at`` so an external
-scheduler can call ``deliver_due`` in a later phase (nothing calls it on a schedule yet).
+inline retries). Anything not delivered stays QUEUED with ``next_attempt_at``; the
+``reminder_dispatch`` automation job (each tick, and opportunistically after an owner's
+Telegram reply) calls ``deliver_due`` to retry it.
 
 Guarantees:
 
@@ -124,8 +125,13 @@ class NotificationService:
             .execution_options(populate_existing=True)
         )
 
-    async def create(self, draft: NotificationDraft) -> Notification:
-        """Store as QUEUED; idempotent on (user_id, dedupe_key). Commits."""
+    async def create(self, draft: NotificationDraft, *, commit: bool = True) -> Notification:
+        """Store as QUEUED; idempotent on (user_id, dedupe_key): a dedupe hit returns the
+        existing row. Commits, unless ``commit=False``: then the row is only flushed and the
+        caller commits it together with its own changes (e.g. a reminder transition).
+
+        The INSERT runs in a savepoint, so a concurrent insert with the same dedupe key rolls
+        back only that savepoint, never the caller's transaction or its loaded objects."""
         if draft.dedupe_key is not None:
             existing = await self._find_by_dedupe(draft.user_id, draft.dedupe_key)
             if existing is not None:
@@ -144,18 +150,23 @@ class NotificationService:
             scheduled_at=now,
             next_attempt_at=now,
         )
-        self.session.add(row)
         try:
-            await self.session.commit()
+            async with self.session.begin_nested():
+                self.session.add(row)
+                await self.session.flush()
         except IntegrityError:
-            # Created concurrently with the same dedupe key: return the winner's row.
-            await self.session.rollback()
+            # Created concurrently with the same dedupe key: only the savepoint was rolled
+            # back (the pending row is discarded); return the winner's row.
             if draft.dedupe_key is None:
                 raise
             existing = await self._find_by_dedupe(draft.user_id, draft.dedupe_key)
             if existing is None:
                 raise
+            if commit:
+                await self.session.commit()
             return existing
+        if commit:
+            await self.session.commit()
         await self.session.refresh(row)
         self._log(row)
         return row
@@ -301,8 +312,8 @@ class NotificationService:
         return await self.deliver(row)
 
     async def deliver_due(self, *, limit: int = 20) -> int:
-        """Deliver QUEUED notifications whose next_attempt_at has passed. For a future
-        scheduler; returns how many were attempted.
+        """Deliver QUEUED notifications whose next_attempt_at has passed (called by the
+        ``reminder_dispatch`` job); returns how many were attempted.
 
         Rows stuck in SENDING (the request died between claim and result) are first moved to
         UNKNOWN: the message may or may not have gone out, so it is never resent automatically.
