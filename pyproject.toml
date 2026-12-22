@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.20.1",
+    "cryptography>=44",
     "fastapi>=0.168.4",
     "groq>=1.7.0",
     "httpx>=0.29.0",
