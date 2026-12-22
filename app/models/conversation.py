@@ -18,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import ConversationStatus, MessageRole, enum_type
+from app.models.enums import ConversationChannel, ConversationStatus, MessageRole, enum_type
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -39,6 +39,12 @@ class Conversation(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         default=ConversationStatus.ACTIVE,
         server_default=ConversationStatus.ACTIVE.value,
+    )
+    channel: Mapped[ConversationChannel] = mapped_column(
+        enum_type(ConversationChannel, "conversation_channel"),
+        nullable=False,
+        default=ConversationChannel.API,
+        server_default=ConversationChannel.API.value,
     )
     last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Highest Message.sequence used so far; incremented under a row lock when appending.

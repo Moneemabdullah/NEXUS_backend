@@ -9,20 +9,27 @@ from app.models.enums import (
     AgentActivityStatus,
     ApprovalStatus,
     AutonomyLevel,
+    ConversationChannel,
     ConversationStatus,
     DataSource,
     IntegrationProvider,
     IntegrationStatus,
     MessageRole,
+    NotificationChannel,
+    NotificationStatus,
+    NotificationType,
     Priority,
     ProjectStatus,
     ScheduleStatus,
     TaskStatus,
+    TelegramUpdateStatus,
 )
 from app.models.integration import Integration
+from app.models.notification import Notification
 from app.models.project import Project
 from app.models.schedule import Schedule
 from app.models.task import Task
+from app.models.telegram import TelegramAccount, TelegramLinkCode, TelegramUpdate
 from app.models.user import User, UserProfile
 
 __all__ = [
@@ -34,6 +41,7 @@ __all__ = [
     "AutonomyLevel",
     "CalendarEvent",
     "Conversation",
+    "ConversationChannel",
     "ConversationStatus",
     "DataSource",
     "Integration",
@@ -41,6 +49,10 @@ __all__ = [
     "IntegrationStatus",
     "Message",
     "MessageRole",
+    "Notification",
+    "NotificationChannel",
+    "NotificationStatus",
+    "NotificationType",
     "Priority",
     "Project",
     "ProjectStatus",
@@ -48,6 +60,10 @@ __all__ = [
     "ScheduleStatus",
     "Task",
     "TaskStatus",
+    "TelegramAccount",
+    "TelegramLinkCode",
+    "TelegramUpdate",
+    "TelegramUpdateStatus",
     "User",
     "UserProfile",
 ]

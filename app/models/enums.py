@@ -40,7 +40,7 @@ class DataSource(StrEnum):
     GOOGLE_CLASSROOM = "google_classroom"
     GOOGLE_CALENDAR = "google_calendar"
     GITHUB = "github"
-    WHATSAPP = "whatsapp"
+    TELEGRAM = "telegram"
     NOTION = "notion"
 
 
@@ -60,7 +60,7 @@ class IntegrationProvider(StrEnum):
     GMAIL = "gmail"
     GOOGLE_CALENDAR = "google_calendar"
     GOOGLE_CLASSROOM = "google_classroom"
-    WHATSAPP = "whatsapp"
+    TELEGRAM = "telegram"
     GITHUB = "github"
     OPEN_METEO = "open_meteo"
     NOTION = "notion"
@@ -80,6 +80,53 @@ class AgentActivityStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class ConversationChannel(StrEnum):
+    """Where a conversation's messages arrive from."""
+
+    API = "api"
+    TELEGRAM = "telegram"
+
+
+class TelegramUpdateStatus(StrEnum):
+    PROCESSING = "processing"
+    PROCESSED = "processed"
+    IGNORED = "ignored"
+    FAILED = "failed"
+
+
+class NotificationChannel(StrEnum):
+    TELEGRAM = "telegram"
+
+
+class NotificationType(StrEnum):
+    TEST = "test"
+    SYSTEM = "system"
+    REMINDER = "reminder"
+    TASK = "task"
+    SCHEDULE = "schedule"
+    BRIEFING = "briefing"
+    AGENT_RESULT = "agent_result"
+    APPROVAL_REQUEST = "approval_request"
+    APPROVAL_RESULT = "approval_result"
+
+
+class NotificationStatus(StrEnum):
+    """Delivery state. SENT means the channel accepted it, not that the person read it.
+
+    QUEUED: stored, not yet attempted (or waiting for a retry at ``next_attempt_at``).
+    SENDING: an attempt is in progress (claimed by one request).
+    SENT: the channel API accepted the message.
+    FAILED: permanently failed, or retries exhausted.
+    UNKNOWN: the outcome of an attempt could not be determined (e.g. timeout after sending).
+    """
+
+    QUEUED = "queued"
+    SENDING = "sending"
+    SENT = "sent"
+    FAILED = "failed"
+    UNKNOWN = "unknown"
 
 
 def enum_type(enum_cls: type[StrEnum], name: str) -> SAEnum:
