@@ -55,6 +55,32 @@ BRIEFING_REQUEST = (
 UNLINK_CONFIRM = "unl:yes"
 UNLINK_CANCEL = "unl:no"
 
+# Inline navigation. "v:" edits the pressed message in place (refresh / switch view);
+# "n:" sends the view as a new message (used under agent replies, which must stay visible).
+VIEW_TASKS = "v:tasks"
+VIEW_TODAY = "v:today"
+NEW_TASKS = "n:tasks"
+NEW_TODAY = "n:today"
+VIEW_CALLBACKS = {VIEW_TASKS: "/tasks", VIEW_TODAY: "/today"}
+NEW_CALLBACKS = {NEW_TASKS: "/tasks", NEW_TODAY: "/today"}
+
+# Per-task actions: "tsk:<action>:<task uuid hex>" (max 38 bytes; Telegram allows 64).
+TASK_PREFIX = "tsk:"
+TASK_DONE = "d"
+TASK_TOMORROW = "t"
+MAX_TASK_BUTTONS = 8
+BUTTON_TITLE_LENGTH = 22
+DEFAULT_DUE_TIME = time(9, 0)
+
+# Persistent quick-reply keyboard under the text box. A tap sends the label as a message,
+# which the handler maps back to the command.
+QUICK_BUTTONS = {
+    "📋 Tasks": "/tasks",
+    "📅 Today": "/today",
+    "📰 Briefing": "/briefing",
+    "❓ Help": "/help",
+}
+
 LINK_INSTRUCTIONS = (
     "🔗 <b>Link your NEXUS account</b>\n\n"
     "1. In the NEXUS admin panel, create a Telegram link code "
@@ -79,7 +105,9 @@ HELP_TEXT = (
     "/status - connection status\n"
     "/link - how linking works\n"
     "/unlink - disconnect this Telegram account\n"
-    "/help - this list"
+    "/help - this list\n\n"
+    "Use the buttons under the text box for quick access, and the ✅ / ⏰ buttons under "
+    "/tasks to complete or postpone a task."
 )
 ALREADY_LINKED = (
     "This Telegram account is already linked to NEXUS.\n\n"
@@ -90,6 +118,92 @@ NEW_CONVERSATION = "🆕 Started a new conversation. Your next message begins a 
 UNLINK_PROMPT = (
     "Unlink this Telegram account from NEXUS? You will stop receiving NEXUS messages here."
 )
+
+
+def quick_keyboard() -> dict[str, Any]:
+    """Reply keyboard shown under the text box for a linked owner."""
+    labels = list(QUICK_BUTTONS)
+    return {
+        "keyboard": [[{"text": t} for t in labels[:2]], [{"text": t} for t in labels[2:]]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": "Message NEXUS…",
+    }
+
+
+def remove_keyboard() -> dict[str, Any]:
+    return {"remove_keyboard": True}
+
+
+def today_keyboard() -> InlineKeyboard:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📋 Tasks", "callback_data": VIEW_TASKS},
+                {"text": "🔄 Refresh", "callback_data": VIEW_TODAY},
+            ]
+        ]
+    }
+
+
+def followup_keyboard() -> InlineKeyboard:
+    """Under an agent reply such as /briefing: open a view as a new message."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📋 Tasks", "callback_data": NEW_TASKS},
+                {"text": "📅 Today", "callback_data": NEW_TODAY},
+            ]
+        ]
+    }
+
+
+def _short(title: str) -> str:
+    title = " ".join(title.split())
+    if len(title) <= BUTTON_TITLE_LENGTH:
+        return title
+    return title[: BUTTON_TITLE_LENGTH - 1].rstrip() + "…"
+
+
+def tasks_keyboard(tasks: list[dict[str, Any]]) -> InlineKeyboard:
+    rows: list[list[dict[str, str]]] = []
+    for index, task in enumerate(tasks[:MAX_TASK_BUTTONS], start=1):
+        try:
+            task_hex = uuid.UUID(str(task.get("id"))).hex
+        except ValueError:
+            continue
+        title = _short(str(task.get("title", "")))
+        rows.append(
+            [
+                {
+                    "text": f"✅ {index}. {title}",
+                    "callback_data": f"{TASK_PREFIX}{TASK_DONE}:{task_hex}",
+                },
+                {
+                    "text": "⏰ Tomorrow",
+                    "callback_data": f"{TASK_PREFIX}{TASK_TOMORROW}:{task_hex}",
+                },
+            ]
+        )
+    rows.append(
+        [
+            {"text": "🔄 Refresh", "callback_data": VIEW_TASKS},
+            {"text": "📅 Today", "callback_data": VIEW_TODAY},
+        ]
+    )
+    return {"inline_keyboard": rows}
+
+
+def parse_task_callback(data: str) -> tuple[str, uuid.UUID] | None:
+    if not data.startswith(TASK_PREFIX):
+        return None
+    action, _, raw = data[len(TASK_PREFIX) :].partition(":")
+    if action not in (TASK_DONE, TASK_TOMORROW) or len(raw) != 32:
+        return None
+    try:
+        return action, uuid.UUID(hex=raw)
+    except ValueError:
+        return None
 
 
 def unlink_keyboard() -> InlineKeyboard:
@@ -216,8 +330,28 @@ async def tasks_text(
     now: Callable[[], datetime],
     user_id: uuid.UUID,
 ) -> str:
-    """Pending tasks via one audited call of the registered ``list_tasks`` tool.
-    The caller commits."""
+    text, _ = await tasks_view(
+        session=session,
+        settings=settings,
+        registry=registry,
+        policy=policy,
+        now=now,
+        user_id=user_id,
+    )
+    return text
+
+
+async def tasks_view(
+    *,
+    session: AsyncSession,
+    settings: Settings,
+    registry: ToolRegistry,
+    policy: PermissionPolicy,
+    now: Callable[[], datetime],
+    user_id: uuid.UUID,
+) -> tuple[str, InlineKeyboard]:
+    """Pending tasks via one audited call of the registered ``list_tasks`` tool, with
+    per-task buttons for the first few. The caller commits."""
     prefs = await user_prefs(session, user_id, settings)
     tasks = await _list_tasks_tool(
         session=session,
@@ -229,7 +363,7 @@ async def tasks_text(
         prefs=prefs,
     )
     if not tasks:
-        return "✅ You have no pending tasks."
+        return "✅ You have no pending tasks.", tasks_keyboard([])
 
     def sort_key(task: dict[str, Any]) -> tuple[int, str]:
         due = task.get("due_at")
@@ -239,20 +373,99 @@ async def tasks_text(
     tasks.sort(key=sort_key)
     today = now().astimezone(ZoneInfo(prefs.timezone)).date()
     lines = [bold(f"Pending tasks ({len(tasks)})"), ""]
-    for task in tasks[:MAX_LISTED]:
+    for index, task in enumerate(tasks[:MAX_LISTED], start=1):
         due = task.get("due_at")
-        lines.append(
-            format_task_line(
-                str(task.get("title", "")),
-                str(task.get("priority", "")),
-                due if isinstance(due, str) else None,
-                prefs.timezone,
-                today,
-            )
+        line = format_task_line(
+            str(task.get("title", "")),
+            str(task.get("priority", "")),
+            due if isinstance(due, str) else None,
+            prefs.timezone,
+            today,
         )
+        lines.append(f"{index}. {line}" if index <= MAX_TASK_BUTTONS else line)
     if len(tasks) > MAX_LISTED:
         lines.append(f"…and {len(tasks) - MAX_LISTED} more.")
-    return "\n".join(lines)
+    return "\n".join(lines), tasks_keyboard(tasks)
+
+
+# --- task buttons ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaskActionResult:
+    ok: bool
+    message: str  # short toast for answerCallbackQuery
+
+
+def _tomorrow_due(current: datetime | None, tz: str, now: datetime) -> datetime:
+    zone = ZoneInfo(tz)
+    tomorrow = now.astimezone(zone).date() + timedelta(days=1)
+    local_time = (
+        ensure_aware(current).astimezone(zone).timetz().replace(tzinfo=None)
+        if current is not None
+        else DEFAULT_DUE_TIME
+    )
+    return datetime.combine(tomorrow, local_time, tzinfo=zone)
+
+
+async def run_task_action(
+    action: str,
+    task_id: uuid.UUID,
+    *,
+    session: AsyncSession,
+    settings: Settings,
+    registry: ToolRegistry,
+    policy: PermissionPolicy,
+    now: Callable[[], datetime],
+    user_id: uuid.UUID,
+) -> TaskActionResult:
+    """Apply a task button through the registered tool, the permission policy and the
+    audited executor, exactly as an agent tool call would be. The pressed button is only a
+    request: ownership is enforced by the tool's user scoping. The caller commits."""
+    prefs = await user_prefs(session, user_id, settings)
+    if action == TASK_DONE:
+        tool_name, raw_args, done_text = (
+            "update_task_status",
+            {"task_id": str(task_id), "status": "done"},
+            "✅ Marked as done",
+        )
+    else:
+        current = await session.scalar(
+            select(Task.due_at).where(Task.id == task_id, Task.user_id == user_id)
+        )
+        due = _tomorrow_due(current, prefs.timezone, now())
+        tool_name, raw_args, done_text = (
+            "reschedule_task",
+            {"task_id": str(task_id), "due_at": due.isoformat()},
+            f"⏰ Moved to tomorrow {due:%H:%M}",
+        )
+    tool = registry.get(tool_name)
+    if tool is None:
+        return TaskActionResult(False, "That action is not available right now.")
+    decision = policy.evaluate(tool, prefs.autonomy).decision
+    if decision is Decision.DENY:
+        return TaskActionResult(False, "That action is not allowed.")
+    if decision is not Decision.ALLOW:
+        return TaskActionResult(
+            False, "Your autonomy setting requires approval for changes. Ask me in chat."
+        )
+    try:
+        args = registry.validate_arguments(tool, raw_args)
+    except ArgumentValidationError:
+        return TaskActionResult(False, "That action is not available right now.")
+    ctx = ToolContext(
+        session=session, user_id=user_id, settings=settings, timezone=prefs.timezone, now=now
+    )
+    outcome = await execute_tool(
+        tool,
+        args,
+        ctx,
+        ActivityLogger(session, user_id),
+        default_timeout=settings.agent_default_tool_timeout_seconds,
+    )
+    if outcome.status != "succeeded":
+        return TaskActionResult(False, "That task no longer exists or couldn't be updated.")
+    return TaskActionResult(True, done_text)
 
 
 # --- /today ---------------------------------------------------------------------------------

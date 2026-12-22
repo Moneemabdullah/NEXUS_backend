@@ -125,7 +125,15 @@ curl -X POST https://<your-vercel-domain>/api/v1/integrations/telegram/webhook/r
   -H "Authorization: Bearer <API_AUTH_SECRET>"
 ```
 
-Response `200`: `{"registered": true, "url": "https://<your-vercel-domain>/api/v1/webhooks/telegram"}`.
+Response `200`:
+`{"registered": true, "url": "https://<your-vercel-domain>/api/v1/webhooks/telegram", "commands_registered": true}`.
+
+Registration also sets the bot's command menu (the "/" Menu button next to the message box)
+via `setMyCommands`: `/tasks`, `/today`, `/briefing`, `/new`, `/status`, `/help` and
+`/unlink` (defined in `app/telegram/menu.py`). This is best-effort: if Telegram rejects it,
+the webhook is still registered and `commands_registered` is `false`; call the endpoint again
+to retry. No BotFather `/setcommands` step is needed. Telegram clients may cache the menu
+for a short while; reopen the chat to see changes.
 
 NEXUS calls `setWebhook` with the **configured** `TELEGRAM_WEBHOOK_URL` (never a URL derived
 from the request), the secret as `secret_token` and `allowed_updates` limited to `message`
@@ -319,6 +327,26 @@ characters. Messages longer than 4000 characters are refused with a short reply.
 messages (photos, stickers, voice) get "I can only read text messages for now"; edited
 messages and other update types are ignored. If the assistant fails (busy conversation,
 timeout, AI rate limit, AI not configured), you get a short explanation instead of a reply.
+
+### Buttons
+
+- **Command menu**: the "/" Menu button next to the text box lists the commands. It is set
+  with `setMyCommands` when the webhook is registered.
+- **Quick-reply keyboard**: after linking, `/start` and `/help`, a persistent keyboard under
+  the text box offers 📋 Tasks · 📅 Today · 📰 Briefing · ❓ Help. A tap sends the label, which
+  a linked owner's chat maps to the command; from anyone else it is ordinary unlinked text.
+  It is removed when you unlink from Telegram.
+- **Task buttons**: `/tasks` numbers the first 8 tasks and adds ✅ (mark done) and ⏰
+  Tomorrow (due tomorrow at the same local time, or 09:00 if it had no due date). A press
+  runs `update_task_status` / `reschedule_task` through the permission policy and the audited
+  executor, scoped to the linked owner, then refreshes the list in place. Under the
+  `suggest_only` autonomy level the buttons refuse and point you to the chat, where the
+  change goes through the normal approval flow.
+- **View buttons**: 🔄 Refresh / 📅 Today / 📋 Tasks under `/tasks` and `/today` edit the
+  message in place; 📋 Tasks / 📅 Today under the `/briefing` reply send a new message.
+
+Callback data never carries anything but an action and an id; the sender, the chat and the
+task's owner are checked on every press.
 
 ## 8. Approvals in Telegram
 

@@ -226,7 +226,7 @@ async def notifications_of(factory: Factory, user_id: uuid.UUID) -> list[Notific
 
 
 def buttons(bot: FakeBot) -> list[dict[str, Any]]:
-    return [c for c in bot.sent() if c["reply_markup"]]
+    return [c for c in bot.sent() if c["reply_markup"] and "inline_keyboard" in c["reply_markup"]]
 
 
 # --- full linking ----------------------------------------------------------------------------

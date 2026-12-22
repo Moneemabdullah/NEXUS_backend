@@ -696,7 +696,10 @@ async def test_callback_unlink_yes(db_session: AsyncSession) -> None:
     bot = FakeBot()
     assert await press(make_deps(db_session, bot=bot), "unl:yes") == "callback:unlink"
     assert len(answers(bot)) == 1
-    assert bot.sent("edit_message_text")[0]["text"].startswith("Telegram unlinked")
+    assert bot.sent("edit_message_text")[0]["text"] == "Unlinked."
+    (sent,) = bot.sent("send_message")
+    assert sent["text"].startswith("Telegram unlinked")
+    assert sent["reply_markup"] == {"remove_keyboard": True}
     assert not (await reload_account(db_session, user.id)).is_active
 
 

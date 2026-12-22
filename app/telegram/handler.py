@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -92,7 +93,7 @@ def _link_service(deps: TelegramDeps) -> TelegramLinkService:
 
 
 async def _send(
-    deps: TelegramDeps, chat_id: int, text: str, *, reply_markup: InlineKeyboard | None = None
+    deps: TelegramDeps, chat_id: int, text: str, *, reply_markup: dict[str, Any] | None = None
 ) -> None:
     """Send one message. Delivery failures are logged and swallowed: the update itself was
     handled, and retrying it would repeat side effects (e.g. a second agent turn)."""
@@ -102,9 +103,14 @@ async def _send(
         logger.warning("telegram_send_failed", error_type=type(exc).__name__)
 
 
-async def _send_long(deps: TelegramDeps, chat_id: int, html: str) -> None:
-    for chunk in split_html(html):
-        await _send(deps, chat_id, chunk)
+async def _send_long(
+    deps: TelegramDeps, chat_id: int, html: str, *, reply_markup: dict[str, Any] | None = None
+) -> None:
+    """Send a long HTML text in chunks; the buttons go under the last chunk."""
+    chunks = split_html(html)
+    for index, chunk in enumerate(chunks):
+        last = index == len(chunks) - 1
+        await _send(deps, chat_id, chunk, reply_markup=reply_markup if last else None)
 
 
 async def _answer(deps: TelegramDeps, query: TgCallbackQuery, text: str | None = None) -> None:
@@ -158,6 +164,8 @@ async def _handle_message(message: TgMessage, deps: TelegramDeps) -> str:
         return "ignored:unsupported"
 
     command = commands.parse_command(message.text)
+    if command is None and (quick := commands.QUICK_BUTTONS.get(message.text.strip())):
+        command = commands.Command(quick, "")
     if command is not None:
         return await _handle_command(command, account, user, chat_id, deps)
 
@@ -184,7 +192,7 @@ async def _handle_unlinked(message: TgMessage, chat_id: int, deps: TelegramDeps)
         except TelegramAccountConflictError:
             await _send(deps, chat_id, commands.CONFLICT_REPLY)
             return "command:/start:conflict"
-        await _send(deps, chat_id, commands.LINKED_REPLY)
+        await _send(deps, chat_id, commands.LINKED_REPLY, reply_markup=commands.quick_keyboard())
         return "command:/start:linked"
     if command is not None and command.name in ("/start", "/help", "/link"):
         await _send(deps, chat_id, commands.LINK_INSTRUCTIONS)
@@ -203,37 +211,29 @@ async def _handle_command(
     name = command.name
     outcome = f"command:{name}"
     if name == "/start":
-        await _send(deps, chat_id, WELCOME_BACK)
+        await _send(deps, chat_id, WELCOME_BACK, reply_markup=commands.quick_keyboard())
     elif name == "/help":
-        await _send(deps, chat_id, commands.HELP_TEXT)
+        await _send(deps, chat_id, commands.HELP_TEXT, reply_markup=commands.quick_keyboard())
     elif name == "/status":
         text = await commands.status_text(
             session=deps.session, settings=deps.settings, account=account, user=user
         )
         await _send(deps, chat_id, text)
-    elif name == "/tasks":
-        try:
-            text = await commands.tasks_text(
-                session=deps.session,
-                settings=deps.settings,
-                registry=deps.registry,
-                policy=deps.policy,
-                now=deps.now,
-                user_id=user.id,
-            )
-        except commands.CommandUnavailableError as exc:
-            await deps.session.commit()  # keep the audit record of a failed tool call
-            await _send(deps, chat_id, str(exc))
+    elif name in ("/tasks", "/today"):
+        view = await _view(name, user.id, deps)
+        if isinstance(view, str):
+            await _send(deps, chat_id, view)
             return f"{outcome}:error"
-        await deps.session.commit()
-        await _send_long(deps, chat_id, text)
-    elif name == "/today":
-        text = await commands.today_text(
-            session=deps.session, settings=deps.settings, now=deps.now, user_id=user.id
-        )
-        await _send_long(deps, chat_id, text)
+        await _send_long(deps, chat_id, view[0], reply_markup=view[1])
     elif name == "/briefing":
-        error = await _agent_turn(commands.BRIEFING_REQUEST, account, user, chat_id, deps)
+        error = await _agent_turn(
+            commands.BRIEFING_REQUEST,
+            account,
+            user,
+            chat_id,
+            deps,
+            reply_markup=commands.followup_keyboard(),
+        )
         return outcome if error is None else f"{outcome}:error:{error}"
     elif name == "/new":
         account.conversation_id = None
@@ -247,6 +247,31 @@ async def _handle_command(
         await _send(deps, chat_id, UNKNOWN_COMMAND)
         return "command:unknown"
     return outcome
+
+
+async def _view(
+    name: str, user_id: uuid.UUID, deps: TelegramDeps
+) -> tuple[str, InlineKeyboard] | str:
+    """Render /tasks or /today with its buttons. A str result is a safe error message."""
+    if name == "/today":
+        text = await commands.today_text(
+            session=deps.session, settings=deps.settings, now=deps.now, user_id=user_id
+        )
+        return text, commands.today_keyboard()
+    try:
+        view = await commands.tasks_view(
+            session=deps.session,
+            settings=deps.settings,
+            registry=deps.registry,
+            policy=deps.policy,
+            now=deps.now,
+            user_id=user_id,
+        )
+    except commands.CommandUnavailableError as exc:
+        await deps.session.commit()  # keep the audit record of a failed tool call
+        return str(exc)
+    await deps.session.commit()
+    return view
 
 
 # --- agent turns ----------------------------------------------------------------------------
@@ -293,7 +318,13 @@ async def _set_account_conversation(
 
 
 async def _agent_turn(
-    content: str, account: TelegramAccount, user: User, chat_id: int, deps: TelegramDeps
+    content: str,
+    account: TelegramAccount,
+    user: User,
+    chat_id: int,
+    deps: TelegramDeps,
+    *,
+    reply_markup: InlineKeyboard | None = None,
 ) -> str | None:
     """One ConversationService turn in the account's conversation. Returns None on success
     or a short error code (the friendly message has been sent)."""
@@ -342,7 +373,7 @@ async def _agent_turn(
 
     html = render_markdown(outcome.assistant_message.content or "")
     if html.strip():
-        await _send_long(deps, chat_id, html)
+        await _send_long(deps, chat_id, html, reply_markup=reply_markup)
     else:
         await _send(deps, chat_id, EMPTY_REPLY)
 
@@ -399,10 +430,16 @@ async def _handle_callback(query: TgCallbackQuery, deps: TelegramDeps) -> str:
         except Exception:
             await _answer(deps, query)
             raise
+    if data.startswith(commands.TASK_PREFIX):
+        return await _task_callback(query, query.message, data, user.id, deps)
+    if data in commands.VIEW_CALLBACKS or data in commands.NEW_CALLBACKS:
+        return await _view_callback(query, query.message, data, user.id, deps)
     if data == commands.UNLINK_CONFIRM:
         await _answer(deps, query)
+        chat_id = query.message.chat.id
         await _link_service(deps).unlink(account.user_id)
-        await _edit(deps, query.message, UNLINKED_DONE)
+        await _edit(deps, query.message, "Unlinked.")
+        await _send(deps, chat_id, UNLINKED_DONE, reply_markup=commands.remove_keyboard())
         return "callback:unlink"
     if data == commands.UNLINK_CANCEL:
         await _answer(deps, query)
@@ -412,8 +449,63 @@ async def _handle_callback(query: TgCallbackQuery, deps: TelegramDeps) -> str:
     return "ignored:callback_unknown"
 
 
-async def _edit(deps: TelegramDeps, message: TgMessage, text: str) -> None:
+async def _task_callback(
+    query: TgCallbackQuery, message: TgMessage, data: str, user_id: uuid.UUID, deps: TelegramDeps
+) -> str:
+    parsed = commands.parse_task_callback(data)
+    if parsed is None:
+        await _answer(deps, query, STALE_BUTTON)
+        return "ignored:callback_unknown"
+    action, task_id = parsed
+    result = await commands.run_task_action(
+        action,
+        task_id,
+        session=deps.session,
+        settings=deps.settings,
+        registry=deps.registry,
+        policy=deps.policy,
+        now=deps.now,
+        user_id=user_id,
+    )
+    await deps.session.commit()  # the change and its audit record
+    await _answer(deps, query, result.message)
+    outcome = f"callback:task:{'done' if action == commands.TASK_DONE else 'tomorrow'}"
+    if not result.ok:
+        return f"{outcome}:refused"
+    view = await _view("/tasks", user_id, deps)
+    if not isinstance(view, str):
+        await _edit(deps, message, split_html(view[0])[0], reply_markup=view[1])
+    return outcome
+
+
+async def _view_callback(
+    query: TgCallbackQuery, message: TgMessage, data: str, user_id: uuid.UUID, deps: TelegramDeps
+) -> str:
+    await _answer(deps, query)
+    in_place = data in commands.VIEW_CALLBACKS
+    name = commands.VIEW_CALLBACKS[data] if in_place else commands.NEW_CALLBACKS[data]
+    view = await _view(name, user_id, deps)
+    if isinstance(view, str):
+        await _send(deps, message.chat.id, view)
+        return f"callback:view:{name[1:]}:error"
+    text, markup = view
+    if in_place:
+        await _edit(deps, message, split_html(text)[0], reply_markup=markup)
+    else:
+        await _send_long(deps, message.chat.id, text, reply_markup=markup)
+    return f"callback:view:{name[1:]}"
+
+
+async def _edit(
+    deps: TelegramDeps,
+    message: TgMessage,
+    text: str,
+    *,
+    reply_markup: InlineKeyboard | None = None,
+) -> None:
     try:
-        await deps.bot.edit_message_text(message.chat.id, message.message_id, text)
+        await deps.bot.edit_message_text(
+            message.chat.id, message.message_id, text, reply_markup=reply_markup
+        )
     except TelegramError as exc:
         logger.warning("telegram_edit_failed", error_type=type(exc).__name__)
