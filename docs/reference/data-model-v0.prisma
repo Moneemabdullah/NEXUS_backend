@@ -1,0 +1,408 @@
+// NEXUS — initial database schema (Phase 1)
+// Target: Neon PostgreSQL via the @prisma/adapter-neon driver adapter.
+//
+// Conventions
+// - cuid string ids, `createdAt` / `updatedAt` on every mutable model
+// - timestamps stored as timestamptz
+// - tables mapped to snake_case names
+// - every user-owned row cascades on user deletion
+// - secrets are NEVER stored in plaintext: integration credentials are stored
+//   as an AES-256-GCM envelope (see src/server/security/encryption.ts)
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ──────────────────────────────────────────────────────────────────
+
+enum AutonomyLevel {
+  SUGGEST_ONLY // agents only propose; the user performs every action
+  ASK_BEFORE_ACTING // agents prepare actions and wait for approval
+  AUTONOMOUS // agents act within granted permissions and report afterwards
+}
+
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  BLOCKED
+  DONE
+  CANCELLED
+}
+
+enum Priority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  ARCHIVED
+}
+
+/// Where a record originated. MANUAL = created by the user inside NEXUS.
+enum DataSource {
+  MANUAL
+  AGENT
+  GMAIL
+  GOOGLE_CLASSROOM
+  GOOGLE_CALENDAR
+  GITHUB
+  WHATSAPP
+  NOTION
+}
+
+enum ScheduleStatus {
+  DRAFT
+  ACTIVE
+  COMPLETED
+  SUPERSEDED
+}
+
+enum AgentType {
+  ASSISTANT
+  DAILY_PLANNER
+  DEADLINE_MONITOR
+  REMINDER
+  RESCHEDULER
+  EMAIL_TRIAGE
+}
+
+enum AgentActivityStatus {
+  PENDING
+  RUNNING
+  AWAITING_APPROVAL
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum MemoryKind {
+  PREFERENCE
+  FACT
+  ROUTINE
+  GOAL
+  CONTEXT
+}
+
+enum IntegrationProvider {
+  GMAIL
+  GOOGLE_CLASSROOM
+  GOOGLE_CALENDAR
+  WHATSAPP
+  GITHUB
+  WEATHER
+  NOTION
+}
+
+enum IntegrationStatus {
+  NOT_CONNECTED
+  PENDING
+  CONNECTED
+  ERROR
+  REVOKED
+}
+
+enum NotificationType {
+  REMINDER
+  DEADLINE
+  AGENT_UPDATE
+  APPROVAL_REQUEST
+  SYSTEM
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  WHATSAPP
+  PUSH
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  READ
+  FAILED
+  CANCELLED
+}
+
+// ─── Identity ───────────────────────────────────────────────────────────────
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  name          String?
+  image         String?
+  emailVerified DateTime? @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+
+  profile         UserProfile?
+  tasks           Task[]
+  projects        Project[]
+  schedules       Schedule[]
+  calendarEvents  CalendarEvent[]
+  agentActivities AgentActivity[]
+  memories        Memory[]
+  integrations    Integration[]
+  notifications   Notification[]
+
+  @@map("users")
+}
+
+model UserProfile {
+  id                 String        @id @default(cuid())
+  userId             String        @unique
+  displayName        String?
+  timezone           String        @default("UTC") // IANA zone, e.g. "Asia/Dhaka"
+  locale             String        @default("en")
+  institution        String?
+  programOfStudy     String?
+  /// Working window in minutes from local midnight (e.g. 540 = 09:00).
+  workdayStartMinute Int           @default(540)
+  workdayEndMinute   Int           @default(1080)
+  /// Local time the daily plan is generated, minutes from midnight.
+  dailyPlanMinute    Int           @default(420)
+  autonomyLevel      AutonomyLevel @default(ASK_BEFORE_ACTING)
+  /// Free-form preferences validated by Zod (see src/schemas/profile.ts).
+  preferences        Json          @default("{}")
+  createdAt          DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime      @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+// ─── Work ───────────────────────────────────────────────────────────────────
+
+model Project {
+  id            String        @id @default(cuid())
+  userId        String
+  name          String
+  description   String?
+  status        ProjectStatus @default(ACTIVE)
+  color         String? // hex token for UI accents
+  dueAt         DateTime?     @db.Timestamptz(3)
+  repositoryUrl String?
+  source        DataSource    @default(MANUAL)
+  externalId    String?
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime      @updatedAt @db.Timestamptz(3)
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tasks Task[]
+
+  @@unique([userId, source, externalId])
+  @@index([userId, status])
+  @@map("projects")
+}
+
+model Task {
+  id               String     @id @default(cuid())
+  userId           String
+  projectId        String?
+  parentTaskId     String?
+  title            String
+  description      String?
+  status           TaskStatus @default(TODO)
+  priority         Priority   @default(MEDIUM)
+  dueAt            DateTime?  @db.Timestamptz(3)
+  scheduledStartAt DateTime?  @db.Timestamptz(3)
+  scheduledEndAt   DateTime?  @db.Timestamptz(3)
+  estimatedMinutes Int?
+  completedAt      DateTime?  @db.Timestamptz(3)
+  /// Number of times an agent or the user moved this task to a later slot.
+  rescheduleCount  Int        @default(0)
+  tags             String[]   @default([])
+  source           DataSource @default(MANUAL)
+  externalId       String?
+  createdAt        DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime   @updatedAt @db.Timestamptz(3)
+
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project         Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  parentTask      Task?           @relation("Subtasks", fields: [parentTaskId], references: [id], onDelete: Cascade)
+  subtasks        Task[]          @relation("Subtasks")
+  calendarEvents  CalendarEvent[]
+  notifications   Notification[]
+  agentActivities AgentActivity[]
+
+  @@unique([userId, source, externalId])
+  @@index([userId, status])
+  @@index([userId, dueAt])
+  @@index([userId, scheduledStartAt])
+  @@index([projectId])
+  @@index([parentTaskId])
+  @@map("tasks")
+}
+
+// ─── Time ───────────────────────────────────────────────────────────────────
+
+/// A generated or hand-made plan for one local day.
+model Schedule {
+  id          String         @id @default(cuid())
+  userId      String
+  /// The local calendar day this plan covers (date only).
+  date        DateTime       @db.Date
+  status      ScheduleStatus @default(DRAFT)
+  summary     String?
+  /// Ordered time blocks, validated by Zod (see src/schemas/schedule.ts).
+  blocks      Json           @default("[]")
+  generatedBy AgentType?
+  createdAt   DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime       @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, date])
+  @@index([userId, status])
+  @@map("schedules")
+}
+
+model CalendarEvent {
+  id            String     @id @default(cuid())
+  userId        String
+  integrationId String?
+  taskId        String?
+  title         String
+  description   String?
+  location      String?
+  startsAt      DateTime   @db.Timestamptz(3)
+  endsAt        DateTime   @db.Timestamptz(3)
+  isAllDay      Boolean    @default(false)
+  timezone      String?
+  source        DataSource @default(MANUAL)
+  externalId    String?
+  createdAt     DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime   @updatedAt @db.Timestamptz(3)
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  integration Integration? @relation(fields: [integrationId], references: [id], onDelete: SetNull)
+  task        Task?        @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, source, externalId])
+  @@index([userId, startsAt])
+  @@index([integrationId])
+  @@index([taskId])
+  @@map("calendar_events")
+}
+
+// ─── Agents & memory ────────────────────────────────────────────────────────
+
+/// Audit log of everything an agent proposed or did. Never edited after completion.
+model AgentActivity {
+  id               String              @id @default(cuid())
+  userId           String
+  agent            AgentType
+  action           String // machine-readable verb, e.g. "task.reschedule"
+  status           AgentActivityStatus @default(PENDING)
+  summary          String // human-readable description shown in the UI
+  input            Json?
+  output           Json?
+  errorMessage     String?
+  requiresApproval Boolean             @default(false)
+  approvedAt       DateTime?           @db.Timestamptz(3)
+  startedAt        DateTime?           @db.Timestamptz(3)
+  completedAt      DateTime?           @db.Timestamptz(3)
+  taskId           String?
+  createdAt        DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime            @updatedAt @db.Timestamptz(3)
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  task          Task?          @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  notifications Notification[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, status])
+  @@index([userId, agent])
+  @@index([taskId])
+  @@map("agent_activities")
+}
+
+/// Long-term facts and preferences the assistant may use as context.
+model Memory {
+  id             String     @id @default(cuid())
+  userId         String
+  kind           MemoryKind
+  content        String
+  /// 1 (trivial) – 5 (critical); used to rank context for the model.
+  importance     Int        @default(3)
+  tags           String[]   @default([])
+  source         DataSource @default(MANUAL)
+  lastAccessedAt DateTime?  @db.Timestamptz(3)
+  expiresAt      DateTime?  @db.Timestamptz(3)
+  createdAt      DateTime   @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime   @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, kind])
+  @@index([userId, importance])
+  @@map("memories")
+}
+
+// ─── Integrations & notifications ───────────────────────────────────────────
+
+model Integration {
+  id                    String              @id @default(cuid())
+  userId                String
+  provider              IntegrationProvider
+  status                IntegrationStatus   @default(NOT_CONNECTED)
+  /// Display label for the connected account, e.g. an email address.
+  accountLabel          String?
+  externalAccountId     String?
+  scopes                String[]            @default([])
+  /// AES-256-GCM envelope ("v1.<iv>.<tag>.<ciphertext>", base64url).
+  /// Plaintext tokens must never be written to this or any other column.
+  encryptedCredentials  String?
+  /// Version of ENCRYPTION_KEY used, to support key rotation.
+  credentialsKeyVersion Int?
+  tokenExpiresAt        DateTime?           @db.Timestamptz(3)
+  lastSyncedAt          DateTime?           @db.Timestamptz(3)
+  lastError             String?
+  createdAt             DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime            @updatedAt @db.Timestamptz(3)
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  calendarEvents CalendarEvent[]
+
+  @@unique([userId, provider])
+  @@index([userId, status])
+  @@map("integrations")
+}
+
+model Notification {
+  id              String              @id @default(cuid())
+  userId          String
+  type            NotificationType
+  channel         NotificationChannel @default(IN_APP)
+  status          NotificationStatus  @default(PENDING)
+  title           String
+  body            String?
+  scheduledFor    DateTime?           @db.Timestamptz(3)
+  sentAt          DateTime?           @db.Timestamptz(3)
+  readAt          DateTime?           @db.Timestamptz(3)
+  taskId          String?
+  agentActivityId String?
+  createdAt       DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime            @updatedAt @db.Timestamptz(3)
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  task          Task?          @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  agentActivity AgentActivity? @relation(fields: [agentActivityId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([status, scheduledFor])
+  @@index([taskId])
+  @@index([agentActivityId])
+  @@map("notifications")
+}
