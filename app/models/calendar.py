@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+from app.models.enums import DataSource, enum_type
+
+if TYPE_CHECKING:
+    from app.models.integration import Integration
+    from app.models.task import Task
+    from app.models.user import User
+
+
+class CalendarEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "calendar_events"
+    __table_args__ = (
+        UniqueConstraint("user_id", "source", "external_id"),
+        CheckConstraint("ends_at >= starts_at", name="time_order"),
+        Index("ix_calendar_events_user_id_starts_at", "user_id", "starts_at"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    integration_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("integrations.id", ondelete="SET NULL"), index=True
+    )
+    task_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("tasks.id", ondelete="SET NULL"), index=True
+    )
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+    location: Mapped[str | None] = mapped_column(String(300))
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    is_all_day: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
+    source: Mapped[DataSource] = mapped_column(
+        enum_type(DataSource, "calendar_event_source"),
+        nullable=False,
+        default=DataSource.MANUAL,
+        server_default=DataSource.MANUAL.value,
+    )
+    external_id: Mapped[str | None] = mapped_column(String(255))
+
+    user: Mapped[User] = relationship(back_populates="calendar_events")
+    integration: Mapped[Integration | None] = relationship(back_populates="calendar_events")
+    task: Mapped[Task | None] = relationship()
