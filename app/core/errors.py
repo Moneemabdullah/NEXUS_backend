@@ -52,7 +52,9 @@ def _envelope(
     request: Request, status_code: int, code: str, message: str, details: Any = None
 ) -> JSONResponse:
     request_id = getattr(request.state, "request_id", None)
-    headers = {"X-Request-ID": request_id} if request_id else None
+    headers: dict[str, str] = {"X-Request-ID": request_id} if request_id else {}
+    if status_code == 401:
+        headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse(
         status_code=status_code,
         content={
@@ -63,7 +65,7 @@ def _envelope(
                 "request_id": request_id,
             }
         },
-        headers=headers,
+        headers=headers or None,
     )
 
 
