@@ -34,6 +34,7 @@ from app.telegram.formatting import (
     truncate,
 )
 from app.telegram.handler import TelegramDeps
+from app.telegram.render import telegram_length
 from app.telegram.schemas import TgCallbackQuery
 from app.utils.redaction import redact_text, sanitize
 from app.utils.time import ensure_aware
@@ -50,6 +51,8 @@ MAX_ARGUMENT_LINES = 12
 INCOMPLETE_DETAILS_NOTE = (
     "Some details are shortened or hidden here. Review the full request in NEXUS before approving."
 )
+# Room left for the outcome line appended when the approval is resolved.
+MAX_DESCRIPTION_LENGTH = MAX_MESSAGE_LENGTH - 600
 RESULT_SUMMARY_LIMIT = 300
 ERROR_SUMMARY_LIMIT = 300
 REJECT_REASON = "Rejected in Telegram"
@@ -141,21 +144,154 @@ def _argument_lines(arguments: Any) -> tuple[list[str], bool]:
     return lines, complete
 
 
-def _describe(approval: ApprovalRequest) -> str:
-    """HTML description of the request; every dynamic part is escaped."""
-    expires = ensure_aware(approval.expires_at).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+# --- approval preview (server-computed by the tool's approval_preview hook) -----------------
+# Values may quote untrusted text (Google event titles, document items): every line is
+# escaped, cut to PREVIEW_LINE_CHARS and the whole preview to PREVIEW_MAX_LINES lines.
+
+PREVIEW_MAX_LINES = 25
+PREVIEW_LINE_CHARS = 160
+PREVIEW_DESCRIPTION_CHARS = 330
+_PREVIEW_HIDDEN = frozenset(
+    {"etag", "action", "event_id", "schedule_item_id", "import_id", "id", "nexus_key"}
+)
+# Machine forms of a time range, hidden next to its human-readable "when".
+_TIME_DETAIL = frozenset(
+    {"start_date", "end_date", "starts_at", "ends_at", "start", "end", "all_day", "timezone"}
+)
+_PREVIEW_ORDER = (
+    "title",
+    "new_title",
+    "calendar",
+    "when",
+    "before",
+    "after",
+    "changes",
+    "location",
+    "new_location",
+    "reminders",
+    "conflict_count",
+    "conflicts",
+    "items",
+    "notifications",
+)
+_ENTRY_ORDER = (
+    "position",
+    "type",
+    "course_code",
+    "title",
+    "when",
+    "location",
+    "kind",
+    "change",
+    "status",
+)
+
+
+def _label(key: str) -> str:
+    return key.replace("_", " ").strip().capitalize() or "Detail"
+
+
+def _scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value)
+
+
+def _ordered_items(mapping: dict[str, Any], order: Sequence[str]) -> list[tuple[str, Any]]:
+    keys = [k for k in order if k in mapping] + [k for k in mapping if k not in order]
+    hidden = _PREVIEW_HIDDEN | (_TIME_DETAIL if "when" in mapping else frozenset())
+    return [
+        (k, mapping[k])
+        for k in keys
+        if k not in hidden and k != "conflicts_checked" and mapping[k] not in (None, "", [], {})
+    ]
+
+
+def _entry(value: Any) -> str:
+    """One list element on one line: a dict's values joined in a stable order."""
+    if isinstance(value, dict):
+        parts = [
+            _scalar(v) if not isinstance(v, dict | list) else json.dumps(v, ensure_ascii=False)
+            for _, v in _ordered_items(value, _ENTRY_ORDER)
+        ]
+        return " · ".join(parts)
+    return _scalar(value)
+
+
+def preview_lines(preview: dict[str, Any], *, prefix: str = "") -> list[str]:
+    """Plain-text (unescaped) lines describing a preview dict, most important keys first."""
+    lines: list[str] = []
+    if "conflict_count" in preview and preview.get("conflicts_checked") is False:
+        preview = {**preview, "conflict_count": "not checked"}
+    for key, value in _ordered_items(preview, _PREVIEW_ORDER):
+        label = f"{prefix}{key.replace('_', ' ')}" if prefix else _label(key)
+        if isinstance(value, dict):
+            if "when" in value:
+                rest = [_scalar(v) for k, v in _ordered_items(value, ()) if k != "when"]
+                lines.append(f"{label}: {' · '.join([str(value['when']), *rest])}")
+            else:
+                lines.extend(preview_lines(value, prefix=f"{label} "))
+        elif isinstance(value, list):
+            if all(not isinstance(v, dict | list) for v in value):
+                lines.append(f"{label}: {', '.join(_scalar(v) for v in value)}")
+            else:
+                if not (key == "conflicts" and "conflict_count" in preview):
+                    lines.append(f"{label}:")
+                lines.extend(f"• {_entry(v)}" for v in value)
+        elif key == "conflict_count":
+            lines.append(f"Conflicts: {'none' if value == 0 else _scalar(value)}")
+        else:
+            lines.append(f"{label}: {_scalar(value)}")
+    return lines
+
+
+def render_preview(preview: dict[str, Any], *, max_lines: int = PREVIEW_MAX_LINES) -> list[str]:
+    """Escaped HTML lines: at most ``max_lines`` (the last one says how many were left out)."""
+    # Description lines get more room: they carry text the model will write to Google, and
+    # the user must see it before approving (calendar previews cap it at 300 characters).
     lines = [
+        truncate(
+            " ".join(line.split()),
+            PREVIEW_DESCRIPTION_CHARS
+            if line.startswith(("Description:", "New description:"))
+            else PREVIEW_LINE_CHARS,
+        )
+        for line in preview_lines(preview)
+    ]
+    if len(lines) > max_lines:
+        hidden = len(lines) - (max_lines - 1)
+        lines = [*lines[: max_lines - 1], f"…and {hidden} more"]
+    return [escape(line) for line in lines]
+
+
+def _describe(approval: ApprovalRequest) -> str:
+    """HTML description of the request; every dynamic part is escaped. With a server-built
+    preview, the preview is shown instead of the raw arguments. Always ≤ 4096 characters."""
+    expires = ensure_aware(approval.expires_at).astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    head = [
         bold("Approval needed"),
         f"Action: {escape(approval.action)}",
         f"Tool: {code(approval.tool_name)}",
     ]
+    tail = [f"Expires: {escape(expires)}"]
+    preview = approval.preview if isinstance(approval.preview, dict) else None
+    if preview:
+        max_lines = PREVIEW_MAX_LINES
+        while True:
+            body = [bold("Preview"), *render_preview(preview, max_lines=max_lines)]
+            text = "\n".join([*head, *body, *tail])
+            if telegram_length(text) <= MAX_DESCRIPTION_LENGTH or max_lines <= 2:
+                break
+            max_lines -= 3
+        return text
+    lines = list(head)
     if approval.arguments:
         detail_lines, complete = _argument_lines(approval.arguments)
         lines.append("Details:")
         lines.extend(detail_lines)
         if not complete:
             lines.append(italic(INCOMPLETE_DETAILS_NOTE))
-    lines.append(f"Expires: {escape(expires)}")
+    lines.extend(tail)
     return "\n".join(lines)
 
 

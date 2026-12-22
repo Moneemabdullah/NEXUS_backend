@@ -5,7 +5,7 @@ Unknown fields are ignored so new Telegram fields never break validation. Only
 "unsupported" and acknowledged without processing.
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -30,12 +30,47 @@ class TgChat(_TgModel):
     first_name: str | None = None
 
 
+class TgPhotoSize(_TgModel):
+    file_id: str = Field(max_length=256)
+    file_unique_id: str | None = Field(default=None, max_length=128)
+    width: int = 0
+    height: int = 0
+    file_size: int | None = None
+
+
+class TgDocument(_TgModel):
+    """A file sent as a document. ``file_name``, ``mime_type`` and ``file_size`` are declared
+    by the sender's client: untrusted (the content is sniffed after download)."""
+
+    file_id: str = Field(max_length=256)
+    file_unique_id: str | None = Field(default=None, max_length=128)
+    file_name: str | None = Field(default=None, max_length=1024)
+    mime_type: str | None = Field(default=None, max_length=256)
+    file_size: int | None = None
+
+
 class TgMessage(_TgModel):
     message_id: int
     date: int
     chat: TgChat
     from_user: TgUser | None = Field(default=None, alias="from")
     text: str | None = Field(default=None, max_length=8192)
+    # Media. The caption is the user's instruction for the file (Telegram allows 1024).
+    caption: str | None = Field(default=None, max_length=4096)
+    photo: list[TgPhotoSize] | None = Field(default=None, max_length=20)
+    document: TgDocument | None = None
+    media_group_id: str | None = Field(default=None, max_length=128)
+    # The message this one replies to (Telegram nests only one level).
+    reply_to_message: "TgMessage | None" = None
+    # Inline keyboard of the message (present on a callback query's message).
+    reply_markup: dict[str, Any] | None = None
+
+    @property
+    def has_file(self) -> bool:
+        return self.document is not None or bool(self.photo)
+
+
+TgMessage.model_rebuild()
 
 
 class TgCallbackQuery(_TgModel):

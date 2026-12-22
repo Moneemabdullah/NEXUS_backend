@@ -22,7 +22,15 @@ import httpx
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.telegram.api import BotInfo, InlineKeyboard, ReplyMarkup, SentMessage, WebhookInfo
+from app.telegram.api import (
+    BotInfo,
+    InlineKeyboard,
+    ReplyMarkup,
+    SentMessage,
+    TelegramFile,
+    TelegramFileTooLargeError,
+    WebhookInfo,
+)
 from app.telegram.errors import (
     TelegramAuthError,
     TelegramBadRequestError,
@@ -41,6 +49,10 @@ logger = get_logger(__name__)
 
 _BOT_TOKEN_PATTERN = re.compile(r"\b\d{5,}:[A-Za-z0-9_-]{20,}")
 _URL_TOKEN_PATTERN = re.compile(r"/bot[^/\s\"']+")
+# getFile paths look like "documents/file_12.pdf" or "photos/file_3.jpg".
+_FILE_PATH_PATTERN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,255}")
+# File downloads (up to 20 MB) get at least this long, whatever the API call timeout is.
+DOWNLOAD_TIMEOUT_SECONDS = 30.0
 
 
 class _RedactBotTokenFilter(logging.Filter):
@@ -229,6 +241,68 @@ class TelegramClient:
             },
         )
 
+    async def get_file(self, file_id: str) -> TelegramFile:
+        result = await self._call("getFile", {"file_id": file_id})
+        if not isinstance(result, dict) or not isinstance(result.get("file_id"), str):
+            raise _unexpected("getFile")
+        unique = result.get("file_unique_id")
+        path = result.get("file_path")
+        return TelegramFile(
+            file_id=result["file_id"],
+            file_unique_id=unique if isinstance(unique, str) else None,
+            file_size=_as_int(result.get("file_size")),
+            file_path=path if isinstance(path, str) and path else None,
+        )
+
+    async def download_file(self, file_path: str, *, max_bytes: int) -> bytes:
+        """Stream ``<base>/file/bot<token>/<file_path>``, at most ``max_bytes`` bytes.
+
+        The URL embeds the bot token: it is never logged, returned or put in an exception.
+        Only paths in getFile's form are accepted (no scheme, no "..", no query)."""
+        if not _FILE_PATH_PATTERN.fullmatch(file_path) or ".." in file_path:
+            raise TelegramBadRequestError("Invalid file path.")
+        token = self._token()
+        url = f"{self._settings.telegram_api_url}/file/bot{token}/{file_path}"
+        http = self._get_http()
+        total = max(self._settings.telegram_api_timeout_seconds, DOWNLOAD_TIMEOUT_SECONDS)
+        timeout = httpx.Timeout(total, connect=min(total, 5.0))
+        error: TelegramError | None = None
+        chunks: list[bytes] = []
+        status = 0
+        try:
+            async with http.stream("GET", url, timeout=timeout) as response:
+                status = response.status_code
+                if status == 200:
+                    declared = _as_int_header(response.headers.get("content-length"))
+                    if declared is not None and declared > max_bytes:
+                        error = TelegramFileTooLargeError("The file is too large.")
+                    else:
+                        size = 0
+                        async for chunk in response.aiter_bytes():
+                            size += len(chunk)
+                            if size > max_bytes:
+                                error = TelegramFileTooLargeError("The file is too large.")
+                                break
+                            chunks.append(chunk)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            _log_exception("downloadFile", exc)
+            error = TelegramNetworkError("Could not connect to Telegram.")
+        except httpx.TimeoutException as exc:
+            _log_exception("downloadFile", exc)
+            error = TelegramTimeoutError("Telegram did not send the file in time.")
+        except httpx.HTTPError as exc:
+            _log_exception("downloadFile", exc)
+            error = TelegramNetworkError("Could not download the file from Telegram.")
+        # Raised outside the except blocks so the httpx exception (with the URL) is not chained.
+        if error is not None:
+            if isinstance(error, TelegramFileTooLargeError):
+                logger.warning("telegram_api_error", method="downloadFile", error_type="too_large")
+            raise error
+        if status != 200:
+            logger.warning("telegram_api_error", method="downloadFile", status=status)
+            raise _map_error(status, "", None)
+        return b"".join(chunks)
+
     async def aclose(self) -> None:
         if self._owns_http and self._http is not None:
             http, self._http = self._http, None
@@ -329,6 +403,12 @@ def _as_int(value: object) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _as_int_header(value: str | None) -> int | None:
+    if value is None or not value.isdigit():
+        return None
+    return int(value)
 
 
 def _unexpected(method: str) -> TelegramError:

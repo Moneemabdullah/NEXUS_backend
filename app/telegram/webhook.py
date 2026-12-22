@@ -358,7 +358,9 @@ async def _finish(
 
 
 def _is_plain_message(update_obj: TgUpdate) -> bool:
-    """A non-command text message, i.e. one that runs an agent turn."""
+    """A non-command message, i.e. one that runs an agent turn. Documents and photos count
+    too (they have no ``text``; a caption is never a command): their intake downloads,
+    extracts and stores an import, then runs a turn, so a reclaimed one is abandoned."""
     message = update_obj.message
     return message is not None and not (message.text or "").lstrip().startswith("/")
 

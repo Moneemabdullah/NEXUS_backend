@@ -4,6 +4,8 @@ use a fake. Every method raises a ``TelegramError`` subclass on failure."""
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from app.telegram.errors import TelegramBadRequestError
+
 
 @dataclass(frozen=True)
 class SentMessage:
@@ -28,6 +30,21 @@ class WebhookInfo:
     last_error_message: str | None
     max_connections: int | None
     allowed_updates: list[str] | None
+
+
+class TelegramFileTooLargeError(TelegramBadRequestError):
+    """A file is larger than the caller's ``max_bytes`` (declared or while streaming)."""
+
+
+@dataclass(frozen=True)
+class TelegramFile:
+    """getFile's result. ``file_path`` is relative to the bot's file endpoint; the full
+    download URL contains the bot token and is never built outside the client."""
+
+    file_id: str
+    file_unique_id: str | None
+    file_size: int | None
+    file_path: str | None
 
 
 InlineKeyboard = dict[str, Any]  # {"inline_keyboard": [[{"text": ..., "callback_data": ...}]]}
@@ -79,6 +96,15 @@ class BotApi(Protocol):
 
     async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
         """Set the bot's command menu. Each item is (command without "/", description)."""
+        ...
+
+    async def get_file(self, file_id: str) -> TelegramFile:
+        """getFile. Bots can download files of at most 20 MB."""
+        ...
+
+    async def download_file(self, file_path: str, *, max_bytes: int) -> bytes:
+        """Stream a file returned by ``get_file``; raises ``TelegramFileTooLargeError`` as soon
+        as more than ``max_bytes`` arrive (or are announced). Never logs the URL."""
         ...
 
     async def aclose(self) -> None: ...

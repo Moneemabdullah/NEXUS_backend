@@ -3,8 +3,11 @@ webhook is registered. Commands are lowercase ``[a-z0-9_]{1,32}``; descriptions 
 
 BOT_COMMANDS: list[tuple[str, str]] = [
     ("tasks", "Pending tasks"),
-    ("today", "Due today, overdue and today's schedule"),
+    ("today", "Due today, overdue, today's plan and reminders"),
     ("briefing", "A short daily briefing"),
+    ("plan", "Today's plan"),
+    ("week", "This week's plan"),
+    ("reminders", "Upcoming reminders"),
     ("new", "Start a new conversation"),
     ("status", "Connection status"),
     ("help", "What I can do"),
