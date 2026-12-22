@@ -35,12 +35,18 @@ from app.integrations.google.oauth import (
     UNEXPECTED_SCOPE,
     GoogleOAuthService,
 )
-from app.integrations.google.scopes import ALL_SERVICES, granted_services
+from app.integrations.google.scopes import (
+    ALL_CAPABILITIES,
+    ALL_SERVICES,
+    granted_capabilities,
+    granted_services,
+)
 from app.models import IntegrationStatus
 from app.schemas.google import (
     GoogleAuthorizeRead,
     GoogleAuthorizeRequest,
     GoogleCallbackRead,
+    GoogleCapabilityName,
     GoogleConfiguredRead,
     GoogleDisconnectRead,
     GoogleDisconnectRequest,
@@ -119,8 +125,11 @@ async def authorize(
     body: Annotated[GoogleAuthorizeRequest | None, Body()] = None,
 ) -> GoogleAuthorizeRead:
     services = body.services if body is not None else None
+    capabilities = body.capabilities if body is not None else None
     started = await service.start(
-        user.id, list(dict.fromkeys(services)) if services is not None else None
+        user.id,
+        list(dict.fromkeys(services)) if services is not None else None,
+        capabilities=list(dict.fromkeys(capabilities)) if capabilities is not None else None,
     )
     response.headers.update(NO_STORE)
     return GoogleAuthorizeRead(
@@ -202,6 +211,7 @@ async def get_status(
     scopes = list(integration.scopes or []) if integration is not None and connected else []
     granted: list[GoogleServiceName] = granted_services(scopes)
     missing: list[GoogleServiceName] = [s for s in ALL_SERVICES if s not in granted]
+    capabilities: list[GoogleCapabilityName] = granted_capabilities(scopes)
     connected_at: datetime | None = None
     if integration is not None and connected:
         raw = (integration.settings or {}).get(CONNECTED_AT_KEY)
@@ -221,6 +231,8 @@ async def get_status(
         account_label=integration.account_label if integration is not None else None,
         granted_services=granted,
         missing_services=missing,
+        capabilities={c: c in capabilities for c in ALL_CAPABILITIES},
+        missing_capabilities=[c for c in ALL_CAPABILITIES if c not in capabilities],
         scopes=scopes,
         token_expires_at=ensure_aware(expires) if expires else None,
         last_synced_at=ensure_aware(synced) if synced else None,

@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 GoogleServiceName = Literal["calendar", "classroom", "gmail"]
+GoogleCapabilityName = Literal["calendar_write"]
 
 
 class GoogleAuthorizeRequest(BaseModel):
@@ -19,7 +20,15 @@ class GoogleAuthorizeRequest(BaseModel):
         default=None,
         min_length=1,
         max_length=3,
-        description="Services to request access to; omitted means all of them.",
+        description="Services to request access to; omitted means all of them. With a "
+        "stored connection, already granted services are requested again as well.",
+    )
+    capabilities: list[GoogleCapabilityName] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1,
+        description="Optional write capabilities: calendar_write lets NEXUS create, change "
+        "and delete events on calendars you own (each change still needs your approval).",
     )
 
 
@@ -49,6 +58,10 @@ class GoogleStatusRead(BaseModel):
     account_label: str | None
     granted_services: list[GoogleServiceName]
     missing_services: list[GoogleServiceName]
+    capabilities: dict[GoogleCapabilityName, bool] = Field(
+        description="Whether each optional write capability was granted."
+    )
+    missing_capabilities: list[GoogleCapabilityName]
     scopes: list[str]
     token_expires_at: datetime | None
     last_synced_at: datetime | None

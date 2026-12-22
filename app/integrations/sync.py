@@ -39,21 +39,34 @@ Implementation notes:
   in the same sync. Notifications whose dedupe key already exists are not counted against
   the cap; the summary message is keyed by a hash of the summarized keys and lists them in
   its payload, so a retried sync does not send the summarized items individually later.
+  Phase 6 monitoring digests ("digest:<hash>") list covered keys the same way and count as
+  summaries here; ``calendar_change_key`` and ``covered_dedupe_keys`` are shared with
+  app.monitoring so the automated and the manual path never notify the same change twice.
+- ``SyncReport.new_deadline_ids`` carries the deadlines created by this run's refresh.
+- Phase 6 hooks: after the services ran, ``apply_calendar_change_hooks`` recomputes the
+  scheduled reminders of every changed or cancelled event (``on_target_changed``) and marks
+  the daily plans dirty once (``mark_plans_dirty``) when any event was new, changed or
+  cancelled, then commits. Every caller of ``sync``/``ensure_fresh`` (POST /sync, context
+  refreshes, agent tools, conflict checks, the monitoring job) is covered. It is idempotent
+  with monitoring's ``observe_sync`` (both only recompute / flag) and runs in a SAVEPOINT: a
+  hook failure is logged (error type only) and never fails the sync. The Calendar write
+  path (``CalendarWriteService``) calls the same function after its own writes.
 """
 
 import hashlib
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.domain.contracts import TargetRef
 from app.integrations.context.daily import (
     SERVICE_SOURCES,
     freshness_of,
@@ -98,12 +111,17 @@ from app.models import (
     Notification,
     NotificationStatus,
     NotificationType,
+    Reminder,
+    ReminderStatus,
+    ReminderTargetType,
 )
 from app.notifications.service import (
     ChannelNotLinkedError,
     NotificationDraft,
     NotificationService,
 )
+from app.planning.dirty import mark_plans_dirty
+from app.reminders.hooks import on_target_changed
 from app.telegram.api import BotApi
 from app.telegram.formatting import escape, truncate
 from app.utils.time import ensure_aware
@@ -116,6 +134,9 @@ DEADLINE_NOTIFY_DAYS = 3
 DEADLINE_NOTIFY_MIN_CONFIDENCE = 0.6
 _TEXT_LIMIT = 200
 SUMMARY_PREFIX = "sync_summary:"
+# Phase 6 monitoring digests (app/monitoring) also list the dedupe keys they cover under
+# SUMMARY_COVERS, so neither path sends an item the other already summarized.
+DIGEST_PREFIX = "digest:"
 SUMMARY_COVERS = "covered_dedupe_keys"
 SUMMARY_LOOKBACK_DAYS = 30
 REAUTH_CODE = ReauthorizationRequiredError.code
@@ -138,6 +159,123 @@ def _fmt(value: datetime, zone: ZoneInfo, has_time: bool = True) -> str:
 
 def _t(value: str | None, fallback: str = "") -> str:
     return escape(truncate(value or fallback, _TEXT_LIMIT))
+
+
+def calendar_change_key(event: CalendarEvent) -> str:
+    """Dedupe key of a changed/cancelled event notification (shared with app.monitoring)."""
+    starts, ends = ensure_aware(event.starts_at), ensure_aware(event.ends_at)
+    return f"calendar:{event.id}:{_short_hash(starts.isoformat(), ends.isoformat(), event.status)}"
+
+
+async def covered_dedupe_keys(
+    session: AsyncSession, user_id: uuid.UUID, *, since: datetime
+) -> set[str]:
+    """Dedupe keys already covered by a sync summary or a monitoring digest created since
+    ``since`` (never sent individually afterwards)."""
+    rows = await session.scalars(
+        select(Notification)
+        .where(
+            Notification.user_id == user_id,
+            or_(
+                Notification.dedupe_key.like(SUMMARY_PREFIX + "%"),
+                Notification.dedupe_key.like(DIGEST_PREFIX + "%"),
+            ),
+            Notification.created_at >= since,
+        )
+        .order_by(Notification.created_at.desc())
+        .limit(100)
+    )
+    covered: set[str] = set()
+    for row in rows.all():
+        keys = (row.payload or {}).get(SUMMARY_COVERS)
+        if isinstance(keys, list):
+            covered.update(str(k) for k in keys)
+    return covered
+
+
+def _unique(*groups: Iterable[uuid.UUID]) -> list[uuid.UUID]:
+    seen: list[uuid.UUID] = []
+    for group in groups:
+        for item in group:
+            if item not in seen:
+                seen.append(item)
+    return seen
+
+
+async def apply_calendar_change_hooks(
+    session: AsyncSession,
+    settings: Settings,
+    user_id: uuid.UUID,
+    changed_event_ids: Iterable[uuid.UUID],
+    cancelled_event_ids: Iterable[uuid.UUID] = (),
+    *,
+    now: datetime,
+    new_event_ids: Iterable[uuid.UUID] = (),
+    previous_starts: Iterable[datetime] = (),
+    previous_known: bool = False,
+) -> bool:
+    """Run the Phase 6 hooks for Calendar rows that a sync or a write just changed.
+
+    - ``on_target_changed`` for each changed or cancelled event that has scheduled
+      reminders (it re-times them, or cancels them for a cancelled event);
+    - ``mark_plans_dirty`` once, from the earliest affected local date (the stored start of
+      every given event plus ``previous_starts``), never earlier than the user's local
+      today (past plans are never regenerated). Unless ``previous_known`` (the write path,
+      which knows the time an event had before), today is included: a sync no longer knows
+      where a moved event was.
+
+    Runs in a SAVEPOINT of ``session`` (the session holding the rows), flushes and never
+    commits. Any failure is logged with its error type only and swallowed; returns whether
+    the hooks ran. Idempotent: calling it again for the same change only recomputes."""
+    targets = _unique(changed_event_ids, cancelled_event_ids)
+    all_ids = _unique(targets, new_event_ids)
+    starts = list(previous_starts)
+    if not all_ids and not starts:
+        return False
+    try:
+        async with session.begin_nested():
+            # The session may not autoflush, and the reminder recompute re-reads rows with
+            # populate_existing: unflushed row changes would be overwritten by stale values.
+            await session.flush()
+            zone = safe_zone(
+                await user_timezone(session, settings, user_id), settings.default_timezone
+            )
+            today = now.astimezone(zone).date()
+            days: list[date] = [] if previous_known else [today]
+            if all_ids:
+                rows = await session.scalars(
+                    select(CalendarEvent.starts_at).where(
+                        CalendarEvent.user_id == user_id, CalendarEvent.id.in_(all_ids)
+                    )
+                )
+                starts.extend(rows.all())
+            days.extend(ensure_aware(s).astimezone(zone).date() for s in starts)
+            if targets:
+                with_reminders = await session.scalars(
+                    select(Reminder.calendar_event_id)
+                    .where(
+                        Reminder.user_id == user_id,
+                        Reminder.calendar_event_id.in_(targets),
+                        Reminder.status == ReminderStatus.SCHEDULED,
+                    )
+                    .distinct()
+                )
+                for event_id in with_reminders.all():
+                    if event_id is None:
+                        continue
+                    await on_target_changed(
+                        session,
+                        settings,
+                        user_id,
+                        TargetRef(ReminderTargetType.CALENDAR_EVENT, event_id),
+                        now=now,
+                    )
+            if days:
+                await mark_plans_dirty(session, user_id, from_day=max(min(days), today), now=now)
+    except Exception as exc:  # hooks never fail a sync or a completed Google write
+        logger.warning("calendar_change_hooks_failed", error_type=type(exc).__name__)
+        return False
+    return True
 
 
 def needs_reauthorization(results: list[SyncResult]) -> bool:
@@ -243,6 +381,7 @@ class SyncCoordinator:
         new_deadlines = await DeadlineService(
             self.session, self.settings, self.user_id, now=self.now
         ).refresh()
+        await self._calendar_hooks(results)
 
         if usable(results):
             row = await self.session.scalar(
@@ -269,8 +408,30 @@ class SyncCoordinator:
             notifications=sent,
         )
         return SyncReport(
-            started_at=started, finished_at=self.now(), results=results, notifications_sent=sent
+            started_at=started,
+            finished_at=self.now(),
+            results=results,
+            notifications_sent=sent,
+            new_deadline_ids=new_deadlines,
         )
+
+    async def _calendar_hooks(self, results: list[SyncResult]) -> None:
+        """Reminder recompute + dirty plans for the Calendar rows this run changed."""
+        new_ids = self._ids(results, "google_calendar", "new_item_ids")
+        changed = [
+            i for i in self._ids(results, "google_calendar", "changed_item_ids") if i not in new_ids
+        ]
+        if not new_ids and not changed:
+            return
+        if await apply_calendar_change_hooks(
+            self.session,
+            self.settings,
+            self.user_id,
+            changed,
+            now=self.now(),
+            new_event_ids=new_ids,
+        ):
+            await self.session.commit()
 
     # --- notifications -------------------------------------------------------------------------
 
@@ -387,14 +548,13 @@ class SyncCoordinator:
                     title, body = "Event changed", f"<b>{_t(event.title)}</b>\nNow: {when}"
                     if not event.is_all_day:
                         body += f" to {ends.astimezone(zone):%H:%M}"
-                key = _short_hash(starts.isoformat(), ends.isoformat(), event.status)
                 pending.append(
                     self._draft(
                         "calendar change",
                         NotificationType.CALENDAR_CHANGE,
                         title,
                         body,
-                        f"calendar:{event.id}:{key}",
+                        calendar_change_key(event),
                     )
                 )
 
@@ -434,22 +594,11 @@ class SyncCoordinator:
 
     async def _summarized_keys(self) -> set[str]:
         """Dedupe keys already covered by a recent summary message (never sent again)."""
-        rows = await self.session.scalars(
-            select(Notification)
-            .where(
-                Notification.user_id == self.user_id,
-                Notification.dedupe_key.like(SUMMARY_PREFIX + "%"),
-                Notification.created_at >= self.now() - timedelta(days=SUMMARY_LOOKBACK_DAYS),
-            )
-            .order_by(Notification.created_at.desc())
-            .limit(100)
+        return await covered_dedupe_keys(
+            self.session,
+            self.user_id,
+            since=self.now() - timedelta(days=SUMMARY_LOOKBACK_DAYS),
         )
-        covered: set[str] = set()
-        for row in rows.all():
-            keys = (row.payload or {}).get(SUMMARY_COVERS)
-            if isinstance(keys, list):
-                covered.update(str(k) for k in keys)
-        return covered
 
     async def _notify(self, results: list[SyncResult], new_deadlines: list[uuid.UUID]) -> int:
         assert self.bot is not None

@@ -14,8 +14,16 @@ Contract:
   ExternalRateLimitError(retry_after from Retry-After); any other 403 (PERMISSION_DENIED /
   forbidden: e.g. a school admin disabled Classroom, or the API is not enabled in the Cloud
   project) -> GoogleAccessDeniedError; 404 -> ExternalNotFoundError;
-  410 -> ExternalServiceError with code "sync_token_expired" (callers reset cursors);
-  5xx / invalid JSON / network -> ExternalServiceError; timeout -> ExternalTimeoutError.
+  410 on a GET -> ExternalServiceError with code "sync_token_expired" (callers reset
+  cursors); 5xx / invalid JSON / network -> ExternalServiceError; timeout ->
+  ExternalTimeoutError.
+- Writes (Phase 6: ``post_json``, ``patch_json``, ``delete``) send a JSON body and optional
+  headers (``If-Match``). Extra mapping: 409 -> ExternalConflictError (code
+  "duplicate_event" for reason ``duplicate``), 412 -> PreconditionFailedError
+  ("event_changed"), 410 -> ExternalGoneError ("external_gone"). A write is never retried,
+  except once after a 401 that a token refresh fixes (the request was not processed). An
+  ambiguous failure (timeout, network error) is reported as such; the caller decides how to
+  confirm the outcome (Calendar inserts use a deterministic id and one GET).
 - Every HTTP call (API requests and token-endpoint calls) is bounded as a whole by
   ``asyncio.timeout(GOOGLE_API_TIMEOUT_SECONDS)``: the httpx timeout limits each phase
   (connect, each read, ...), not the total, so a slowly trickling response could otherwise
@@ -24,7 +32,8 @@ Contract:
   requested (the first page is always fetched, so a cut-short listing still ends on a page
   carrying ``nextPageToken`` and callers see it as incomplete).
 - Never logs or includes in errors: tokens, Authorization headers, codes, client secret,
-  response bodies (log only method, host+path without query, status, error reason).
+  request or response bodies (log only method, host+path without query, status, error
+  reason).
 - The access token is sent only in the Authorization header.
 """
 
@@ -42,6 +51,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.integrations.errors import (
+    ExternalConflictError,
+    ExternalGoneError,
     ExternalNotFoundError,
     ExternalRateLimitError,
     ExternalServiceError,
@@ -50,10 +61,17 @@ from app.integrations.errors import (
     InsufficientScopeError,
     IntegrationError,
     IntegrationNotConfiguredError,
+    PreconditionFailedError,
     ReauthorizationRequiredError,
 )
 from app.integrations.google.credentials import GoogleCredentials, GoogleCredentialStore
-from app.integrations.google.scopes import GoogleService, has_service, normalize_scopes
+from app.integrations.google.scopes import (
+    GoogleCapability,
+    GoogleService,
+    has_capability,
+    has_service,
+    normalize_scopes,
+)
 from app.integrations.transport import google_http_client
 from app.models import Integration
 
@@ -237,9 +255,49 @@ class GoogleApiClient:
                 details={"service": service},
             )
 
+    async def require_capability(self, capability: GoogleCapability) -> None:
+        """InsufficientScopeError unless every scope of ``capability`` was granted."""
+        if not has_capability(await self.granted_scopes(), capability):
+            raise InsufficientScopeError(
+                f"Google {capability} access was not granted. Reconnect Google and allow it.",
+                details={"capability": capability},
+            )
+
     async def get_json(self, url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Authenticated GET returning the decoded JSON object."""
         return await self._request("GET", url, params)
+
+    async def post_json(
+        self,
+        url: str,
+        body: dict[str, Any],
+        params: dict[str, Any] | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated POST with a JSON body. Never retried (except after a 401 refresh)."""
+        return await self._request("POST", url, params, json=body, headers=headers)
+
+    async def patch_json(
+        self,
+        url: str,
+        body: dict[str, Any],
+        params: dict[str, Any] | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated PATCH with a JSON body (send ``If-Match`` in ``headers``)."""
+        return await self._request("PATCH", url, params, json=body, headers=headers)
+
+    async def delete(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Authenticated DELETE; ``{}`` for Google's empty 204 response."""
+        return await self._request("DELETE", url, params, headers=headers)
 
     async def pages(
         self,
@@ -360,7 +418,14 @@ class GoogleApiClient:
         return new_creds
 
     async def _send(
-        self, method: str, url: str, params: dict[str, Any] | None, creds: GoogleCredentials
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None,
+        creds: GoogleCredentials,
+        *,
+        json: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         error: IntegrationError | None = None
         try:
@@ -371,7 +436,9 @@ class GoogleApiClient:
                     method,
                     url,
                     params=params,
-                    headers={"Authorization": f"Bearer {creds.access_token}"},
+                    json=json,
+                    # Caller headers first: the Authorization header can never be replaced.
+                    headers={**(headers or {}), "Authorization": f"Bearer {creds.access_token}"},
                 )
         except (httpx.TimeoutException, TimeoutError) as exc:
             self._log_network(method, url, exc)
@@ -396,15 +463,23 @@ class GoogleApiClient:
         )
 
     async def _request(
-        self, method: str, url: str, params: dict[str, Any] | None
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None,
+        *,
+        json: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         creds = await self._credentials()
         if creds.expires_within(self.now(), REFRESH_MARGIN_SECONDS):
             creds = await self._refresh(force=False)
-        response = await self._send(method, url, params, creds)
+        response = await self._send(method, url, params, creds, json=json, headers=headers)
         if response.status_code == 401:
+            # Google did not process a request it rejected as unauthenticated, so resending
+            # once with a fresh token is safe even for a write. No other retry, ever.
             creds = await self._refresh(force=True, rejected_token=creds.access_token)
-            response = await self._send(method, url, params, creds)
+            response = await self._send(method, url, params, creds, json=json, headers=headers)
         return self._decode(method, response)
 
     def _decode(self, method: str, response: httpx.Response) -> dict[str, Any]:
@@ -454,6 +529,19 @@ class GoogleApiClient:
             raise ExternalNotFoundError(
                 "Google could not find the requested item.", details=details
             )
+        if status == 409:
+            conflict = ExternalConflictError(
+                "Google reports a conflicting item (it already exists).", details=details
+            )
+            if "duplicate" in reasons:
+                conflict.code = "duplicate_event"
+            raise conflict
+        if status == 412:
+            raise PreconditionFailedError(
+                "The item changed at Google since it was last read.", details=details
+            )
+        if status == 410 and method != "GET":
+            raise ExternalGoneError("The item was already deleted at Google.", details=details)
         if status == 410:
             raise SyncTokenExpiredError(
                 "Google sync token expired; a full sync is needed.", details=details

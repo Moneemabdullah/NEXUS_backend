@@ -99,3 +99,27 @@ class InvalidLocationError(IntegrationError):
 
     status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
     code = "invalid_location"
+
+
+class ExternalConflictError(IntegrationError):
+    """HTTP 409 on a write. Google Calendar answers an insert whose client-chosen event id
+    already exists (or existed: deleted ids stay reserved) with reason ``duplicate``; that
+    case carries code ``duplicate_event``."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = "external_conflict"
+
+
+class PreconditionFailedError(IntegrationError):
+    """HTTP 412 for an ``If-Match`` write: the item changed since its etag was read (e.g.
+    after the user approved the change)."""
+
+    status_code = status.HTTP_412_PRECONDITION_FAILED
+    code = "event_changed"
+
+
+class ExternalGoneError(IntegrationError):
+    """HTTP 410 on a write: the item was already deleted."""
+
+    status_code = status.HTTP_410_GONE
+    code = "external_gone"

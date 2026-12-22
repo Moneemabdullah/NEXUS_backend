@@ -24,6 +24,12 @@ Contract:
 - SyncResult.new_item_ids / changed_item_ids are CalendarEvent ids (changed = time, title,
   location or status changed) — used for "calendar change" notifications.
 - Read queries never call Google and only return rows of ``user_id``.
+- ``upsert_event`` is the only Google-event -> row mapper (sync pages and the Phase 6 write
+  path both use it). Besides the fields above it stores ``etag`` (sent as If-Match on
+  writes), ``organizer_self`` (``organizer.self``; None when Google sent no organizer) and
+  ``nexus_key`` (``extendedProperties.private.nexus_key`` of events NEXUS created).
+- ``free_busy`` asks Google's freeBusy endpoint (live, read scope) for busy intervals, for
+  conflict checks beyond the synced window.
 """
 
 import hashlib
@@ -47,6 +53,7 @@ from app.core.errors import NotFoundError
 from app.core.logging import get_logger
 from app.integrations.errors import (
     ExternalRateLimitError,
+    ExternalServiceError,
     InsufficientScopeError,
     IntegrationError,
     IntegrationNotConnectedError,
@@ -75,6 +82,8 @@ from app.utils.time import ensure_aware
 
 CALENDAR_API = "https://www.googleapis.com/calendar/v3"
 CALENDAR_LIST_URL = CALENDAR_API + "/users/me/calendarList"
+FREE_BUSY_URL = CALENDAR_API + "/freeBusy"
+MAX_FREE_BUSY_DAYS = 60  # Google's limit on a freeBusy window is around two months
 
 SOURCE = "google_calendar"
 SETTINGS_KEY = "calendar_categories"
@@ -239,6 +248,36 @@ def _event_times(event: dict[str, Any], fallback_tz: str) -> _Times | None:
     return _Times(starts_utc, ends_utc, all_day, _clip(tz_label, 64))
 
 
+_NEXUS_KEY_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
+
+
+def _etag(event: dict[str, Any]) -> str | None:
+    value = event.get("etag")
+    if isinstance(value, str) and 0 < len(value) <= 64:
+        return value
+    return None
+
+
+def _organizer_self(event: dict[str, Any]) -> bool | None:
+    organizer = event.get("organizer")
+    if not isinstance(organizer, dict):
+        return None
+    return organizer.get("self") is True
+
+
+def _nexus_key(event: dict[str, Any]) -> str | None:
+    props = event.get("extendedProperties")
+    private = props.get("private") if isinstance(props, dict) else None
+    value = private.get("nexus_key") if isinstance(private, dict) else None
+    if isinstance(value, str) and _NEXUS_KEY_RE.match(value):
+        return value
+    return None
+
+
+def _rfc3339_utc(value: datetime) -> str:
+    return ensure_aware(value).astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _calendar_categories(integration: Integration) -> dict[str, EventCategory]:
     raw = (integration.settings or {}).get(SETTINGS_KEY)
     result: dict[str, EventCategory] = {}
@@ -340,6 +379,48 @@ class CalendarService:
                     )
                 )
         return calendars
+
+    async def free_busy(
+        self,
+        client: GoogleApiClient,
+        start: datetime,
+        end: datetime,
+        *,
+        calendar_ids: tuple[str, ...] = ("primary",),
+    ) -> list[tuple[datetime, datetime]]:
+        """Busy (start, end) UTC intervals in [start, end) from Google's freeBusy endpoint,
+        merged across ``calendar_ids``, sorted. Live; needs the calendar read scope. The
+        window is capped at MAX_FREE_BUSY_DAYS. ExternalServiceError when Google reports an
+        error for a calendar (the answer would be incomplete)."""
+        await client.require_service("calendar")
+        start_utc = _utc(start)
+        end_utc = min(_utc(end), start_utc + timedelta(days=MAX_FREE_BUSY_DAYS))
+        if end_utc <= start_utc:
+            return []
+        body = {
+            "timeMin": _rfc3339_utc(start_utc),
+            "timeMax": _rfc3339_utc(end_utc),
+            "items": [{"id": calendar_id} for calendar_id in calendar_ids],
+        }
+        data = await client.post_json(FREE_BUSY_URL, body)
+        calendars = data.get("calendars")
+        busy: list[tuple[datetime, datetime]] = []
+        for calendar_id in calendar_ids:
+            entry = calendars.get(calendar_id) if isinstance(calendars, dict) else None
+            if not isinstance(entry, dict) or entry.get("errors"):
+                logger.warning("calendar.free_busy.incomplete")
+                raise ExternalServiceError("Google could not report busy times for a calendar.")
+            for period in entry.get("busy") or []:
+                if not isinstance(period, dict):
+                    continue
+                period_start = _parse_rfc3339(period.get("start"))
+                period_end = _parse_rfc3339(period.get("end"))
+                if period_start is None or period_end is None:
+                    continue
+                period_start, period_end = _utc(period_start), _utc(period_end)
+                if period_end > period_start:
+                    busy.append((period_start, period_end))
+        return sorted(busy)
 
     async def sync(self, client: GoogleApiClient, *, deadline: float) -> list[SyncResult]:
         """Sync every selected calendar until ``time.monotonic() >= deadline`` (remaining
@@ -581,73 +662,132 @@ class CalendarService:
         existing = {row.external_id: row for row in rows.all()}
         for external_id, event in by_external.items():
             progress.seen.add(external_id)
-            row = existing.get(external_id)
-            status = str(event.get("status") or "confirmed")[:16]
-            if status == "cancelled":
-                if row is not None and row.status != "cancelled":
-                    row.status = "cancelled"
-                    row.external_updated_at = _parse_rfc3339(event.get("updated"))
-                    progress.removed += 1
-                    progress.changed(row.id)
-                continue
-            times = _event_times(event, tz)
-            if times is None:
-                logger.warning("calendar.sync.event_skipped", reason="invalid_times")
-                continue
-            title = (str(event.get("summary") or "").strip() or NO_TITLE)[:300]
-            description = clean_description(event.get("description"))
-            location = _clip(event.get("location"), 300)
-            event_category, category_source = categorize(
-                title, description, calendar_category=category
+            row = self._apply_event(
+                existing.get(external_id),
+                integration.id,
+                calendar_id,
+                external_id,
+                event,
+                tz,
+                category,
+                progress,
             )
-            updated = _parse_rfc3339(event.get("updated"))
-            values: dict[str, Any] = {
-                "integration_id": integration.id,
-                "title": title,
-                "description": description,
-                "location": location,
-                "starts_at": times.starts_at,
-                "ends_at": times.ends_at,
-                "is_all_day": times.is_all_day,
-                "timezone": times.timezone,
-                "category": event_category,
-                "category_source": category_source,
-                "status": status,
-                "calendar_id": calendar_id[:255],
-                "html_link": _clip(event.get("htmlLink"), 2000),
-                "recurring_event_id": _clip(event.get("recurringEventId"), 255),
-                "external_updated_at": updated.astimezone(UTC) if updated else None,
-            }
-            if row is None:
-                row = CalendarEvent(
-                    id=uuid.uuid4(),
-                    user_id=self.user_id,
-                    source=DataSource.GOOGLE_CALENDAR,
-                    external_id=external_id,
-                    **values,
-                )
-                self.session.add(row)
+            if row is not None:
                 existing[external_id] = row
-                progress.new_ids.append(row.id)
-            else:
-                significant = (
-                    row.title != title
-                    or row.location != location
-                    or row.status != status
-                    or row.is_all_day != times.is_all_day
-                    or _utc(row.starts_at) != times.starts_at
-                    or _utc(row.ends_at) != times.ends_at
-                )
-                for key, value in values.items():
-                    if key in ("starts_at", "ends_at", "external_updated_at"):
-                        current = getattr(row, key)
-                        if current is not None and value is not None and _utc(current) == value:
-                            continue
-                    if getattr(row, key) != value:
-                        setattr(row, key, value)
-                if significant:
-                    progress.changed(row.id)
-            progress.upserted += 1
+
+    async def upsert_event(
+        self,
+        integration: Integration,
+        calendar_id: str,
+        event: dict[str, Any],
+        *,
+        progress: _Progress | None = None,
+    ) -> CalendarEvent | None:
+        """Store one Google event JSON (e.g. a write's response) exactly as a sync would.
+        Returns the row; None for an event without an id, with invalid times, or cancelled
+        and never stored. Flushes nothing and never commits."""
+        if not event.get("id"):
+            return None
+        external_id = external_event_id(calendar_id, str(event["id"]))
+        row = await self.session.scalar(
+            select(CalendarEvent).where(
+                CalendarEvent.user_id == self.user_id,
+                CalendarEvent.source == DataSource.GOOGLE_CALENDAR,
+                CalendarEvent.external_id == external_id,
+            )
+        )
+        tz = await self._user_timezone()
+        category = _calendar_categories(integration).get(calendar_id)
+        return self._apply_event(
+            row,
+            integration.id,
+            calendar_id,
+            external_id,
+            event,
+            tz,
+            category,
+            progress or _Progress(),
+        )
+
+    def _apply_event(
+        self,
+        row: CalendarEvent | None,
+        integration_id: uuid.UUID,
+        calendar_id: str,
+        external_id: str,
+        event: dict[str, Any],
+        tz: str,
+        category: EventCategory | None,
+        progress: _Progress,
+    ) -> CalendarEvent | None:
+        status = str(event.get("status") or "confirmed")[:16]
+        if status == "cancelled":
+            if row is not None and row.status != "cancelled":
+                row.status = "cancelled"
+                row.external_updated_at = _parse_rfc3339(event.get("updated"))
+                row.etag = _etag(event) or row.etag
+                progress.removed += 1
+                progress.changed(row.id)
+            return row
+        times = _event_times(event, tz)
+        if times is None:
+            logger.warning("calendar.sync.event_skipped", reason="invalid_times")
+            return row
+        title = (str(event.get("summary") or "").strip() or NO_TITLE)[:300]
+        description = clean_description(event.get("description"))
+        location = _clip(event.get("location"), 300)
+        event_category, category_source = categorize(title, description, calendar_category=category)
+        updated = _parse_rfc3339(event.get("updated"))
+        values: dict[str, Any] = {
+            "integration_id": integration_id,
+            "title": title,
+            "description": description,
+            "location": location,
+            "starts_at": times.starts_at,
+            "ends_at": times.ends_at,
+            "is_all_day": times.is_all_day,
+            "timezone": times.timezone,
+            "category": event_category,
+            "category_source": category_source,
+            "status": status,
+            "calendar_id": calendar_id[:255],
+            "html_link": _clip(event.get("htmlLink"), 2000),
+            "recurring_event_id": _clip(event.get("recurringEventId"), 255),
+            "external_updated_at": updated.astimezone(UTC) if updated else None,
+            "etag": _etag(event),
+            "organizer_self": _organizer_self(event),
+            "nexus_key": _nexus_key(event),
+        }
+        if row is None:
+            row = CalendarEvent(
+                id=uuid.uuid4(),
+                user_id=self.user_id,
+                source=DataSource.GOOGLE_CALENDAR,
+                external_id=external_id,
+                **values,
+            )
+            self.session.add(row)
+            progress.new_ids.append(row.id)
+        else:
+            significant = (
+                row.title != title
+                or row.location != location
+                or row.status != status
+                or row.is_all_day != times.is_all_day
+                or _utc(row.starts_at) != times.starts_at
+                or _utc(row.ends_at) != times.ends_at
+            )
+            for key, value in values.items():
+                if key in ("starts_at", "ends_at", "external_updated_at"):
+                    current = getattr(row, key)
+                    if current is not None and value is not None and _utc(current) == value:
+                        continue
+                if getattr(row, key) != value:
+                    setattr(row, key, value)
+            if significant:
+                progress.changed(row.id)
+        progress.upserted += 1
+        return row
 
     async def _remove_unseen(self, calendar_id: str, progress: _Progress) -> None:
         """After a complete full sync, stored events of the window that Google no longer

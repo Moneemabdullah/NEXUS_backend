@@ -7,10 +7,14 @@ Contract:
   (secrets.token_urlsafe(64)) stored encrypted; expires after
   GOOGLE_OAUTH_STATE_TTL_MINUTES; older unused states of the user are deleted; commits.
   URL: https://accounts.google.com/o/oauth2/v2/auth with response_type=code, client_id,
-  redirect_uri, scope (exact ``scopes_for(services)``), state, code_challenge(+method S256),
-  access_type=offline, include_granted_scopes=false, prompt=consent, plus login_hint when
-  exactly one account is allowed (``settings.google_allowed_accounts``). In production an
-  allow-list (GOOGLE_ALLOWED_ACCOUNT_EMAILS or OWNER_EMAIL) is required.
+  redirect_uri, scope (exact ``scopes_for(services, capabilities)``), state,
+  code_challenge(+method S256), access_type=offline, include_granted_scopes=false,
+  prompt=consent, plus login_hint when exactly one account is allowed
+  (``settings.google_allowed_accounts``). In production an allow-list
+  (GOOGLE_ALLOWED_ACCOUNT_EMAILS or OWNER_EMAIL) is required.
+  Because include_granted_scopes=false makes the new grant replace the old one, a user with a
+  stored connection is asked for the union of what is already granted (services and
+  capabilities) and what is requested: adding ``calendar_write`` never drops read access.
 - ``complete``: looks up the state by hash (SELECT ... FOR UPDATE), rejects unknown, used or
   expired (OAuthStateError); marks it used and commits BEFORE exchanging (single use even if
   the exchange fails). A Google ``error`` param -> OAuthCallbackError (code = the error, e.g.
@@ -66,9 +70,13 @@ from app.integrations.google.http import (
     token_request,
 )
 from app.integrations.google.scopes import (
+    ALL_CAPABILITIES,
     ALL_SERVICES,
     ALLOWED_SCOPES,
+    GoogleCapability,
     GoogleService,
+    granted_capabilities,
+    granted_services,
     normalize_scopes,
     scopes_for,
 )
@@ -221,12 +229,30 @@ class GoogleOAuthService:
         self.now = now
 
     async def start(
-        self, user_id: uuid.UUID, services: list[GoogleService] | None = None
+        self,
+        user_id: uuid.UUID,
+        services: list[GoogleService] | None = None,
+        *,
+        capabilities: list[GoogleCapability] | None = None,
     ) -> AuthorizationStart:
-        """``services`` None means all of calendar, classroom and gmail."""
+        """``services`` None means all of calendar, classroom and gmail. ``capabilities``
+        (e.g. ``calendar_write``) are only requested when asked for. With a stored
+        connection, its granted services and capabilities are requested again too."""
         require_configured(self.settings)
         cipher = CredentialCipher.from_settings(self.settings)
-        scopes = scopes_for(list(ALL_SERVICES) if services is None else services)
+        wanted_services = set(ALL_SERVICES if services is None else services)
+        wanted_capabilities = set(capabilities or ())
+        current = await GoogleCredentialStore(
+            self.session, self.settings, self.now
+        ).get_integration(user_id)
+        if current is not None and current.encrypted_credentials is not None:
+            granted = list(current.scopes or [])
+            wanted_services.update(granted_services(granted))
+            wanted_capabilities.update(granted_capabilities(granted))
+        scopes = scopes_for(
+            [s for s in ALL_SERVICES if s in wanted_services],
+            [c for c in ALL_CAPABILITIES if c in wanted_capabilities],
+        )
         state = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         now = self.now()

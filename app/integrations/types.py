@@ -253,6 +253,9 @@ class SyncReport(_Model):
     finished_at: datetime
     results: list[SyncResult] = Field(default_factory=list)
     notifications_sent: int = 0
+    # Ids of ExtractedDeadline rows created by this run's DeadlineService.refresh (Phase 6
+    # monitoring observes them like the sync's own "deadline:<id>" notifications).
+    new_deadline_ids: list[uuid.UUID] = Field(default_factory=list)
 
 
 class SyncStateItem(_Model):
