@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "app/main.py": {
-      "excludeFiles": "{tests/**,docs/**,migrations/**,scripts/**,alembic.ini,.venv/**,**/__pycache__/**,.pytest_cache/**,.ruff_cache/**,.mypy_cache/**}"
+      "excludeFiles": "{tests/**,docs/**,migrations/**,scripts/**,alembic.ini,.venv/**,**/__pycache__/**,.pytest_cache/**,.ruff_cache/**,.mypy_cache/**}",
+      "maxDuration": 300
     }
   }
 }
