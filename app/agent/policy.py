@@ -26,12 +26,15 @@ class PermissionPolicy:
     2. SENSITIVE tools always need an explicit user approval.
     3. Tools flagged ``requires_approval`` need approval.
     4. WRITE tools need approval when the user's autonomy level is SUGGEST_ONLY.
-    5. WRITE tools need approval at the default ASK_BEFORE_ACTING once untrusted external
-       content (an email body, Classroom or Calendar text) has entered the turn: the call may
-       follow instructions planted in that content rather than the user's request.
+    5. WRITE tools need approval at every autonomy level once untrusted external content
+       (an email body, Classroom, Calendar or document text) has entered the turn: the call
+       may follow instructions planted in that content rather than the user's request.
+       That includes titles of tasks, schedule items, plan blocks and reminders (they may
+       come from those sources): tools flagged ``returns_untrusted``, a proactive NEXUS
+       notice in the context window, and a reply note quoting item titles.
+       AUTONOMOUS opts out of routine approvals, not this one.
     6. Everything else (READ, and WRITE at ASK_BEFORE_ACTING/AUTONOMOUS) runs, because the
-       user asked for it in this conversation. AUTONOMOUS is the user's explicit opt-out of
-       approvals, so rule 5 does not apply to it.
+       user asked for it in this conversation.
     """
 
     def evaluate(

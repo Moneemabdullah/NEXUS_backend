@@ -32,6 +32,7 @@ from app.agent.tools.base import (
     ToolError,
     ToolSpec,
     default_output_summary,
+    id_output_summary,
 )
 from app.integrations.context.daily import DailyContextService, service_status
 from app.integrations.context.deadlines import DeadlineService
@@ -558,6 +559,8 @@ INTEGRATION_TOOLS: tuple[ToolSpec, ...] = (
         access="read",
         timeout_seconds=SINGLE_SOURCE_TIMEOUT_SECONDS,
         persist_output=False,
+        # Keep event ids/times (never titles) so "move that meeting" resolves next turn.
+        output_summary=id_output_summary(kind="event"),
         action_label="Read your calendar events",
     ),
     ToolSpec(
@@ -570,6 +573,8 @@ INTEGRATION_TOOLS: tuple[ToolSpec, ...] = (
         access="read",
         timeout_seconds=SINGLE_SOURCE_TIMEOUT_SECONDS,
         persist_output=False,
+        # Keep event ids/times (never titles) so "move that meeting" resolves next turn.
+        output_summary=id_output_summary(kind="event"),
         action_label="Read your upcoming calendar events",
     ),
     ToolSpec(

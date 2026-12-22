@@ -5,6 +5,9 @@ A provider instance is meant to live for one request (see ``app.ai.dependencies`
 keeps the HTTP client on the event loop that created it, the safe choice on serverless.
 """
 
+import base64
+import json
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -20,11 +23,36 @@ from app.ai.errors import (
     LLMRateLimitError,
     LLMTimeoutError,
 )
-from app.ai.types import LLMMessage, LLMResponse, TokenUsage, ToolCall, ToolDefinition
+from app.ai.extraction import (
+    MAX_IMAGES_PER_REQUEST,
+    ExtractionOutputError,
+    VisionNotSupportedError,
+)
+from app.ai.types import (
+    ContentPart,
+    ImagePart,
+    LLMMessage,
+    LLMResponse,
+    OutputSchema,
+    StructuredResult,
+    TextPart,
+    TokenUsage,
+    ToolCall,
+    ToolDefinition,
+)
 from app.core.config import Settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+# Models known to accept ``response_format={"type": "json_schema", "strict": true}`` on Groq.
+# Any other model gets JSON mode (``json_object``) and relies on the prompt plus the
+# caller's validation.
+STRICT_SCHEMA_MODELS = frozenset({"openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"})
+# Groq's error code when a strict-schema answer failed its own validation.
+_JSON_VALIDATE_FAILED = "json_validate_failed"
+# Reasoning models may prefix their answer with a <think> block.
+_THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 
 
 class GroqProvider:
@@ -76,6 +104,58 @@ class GroqProvider:
             raise _map_error(exc) from None
         return _normalize(completion)
 
+    async def extract(
+        self,
+        parts: Sequence[ContentPart],
+        schema: OutputSchema,
+        model: str,
+        *,
+        system_prompt: str,
+        max_tokens: int = 8192,
+    ) -> StructuredResult:
+        """``StructuredExtractor``: one tool-less call; one retry when the answer is not a
+        JSON object. Content is never logged."""
+        images = [part for part in parts if isinstance(part, ImagePart)]
+        if len(images) > MAX_IMAGES_PER_REQUEST:
+            raise ValueError(f"At most {MAX_IMAGES_PER_REQUEST} images per request")
+        if images and not model:
+            raise VisionNotSupportedError("No vision model is configured.")
+        client = self._get_client()
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": _user_content(parts)},
+            ],
+            "temperature": 0,
+            "max_completion_tokens": max_tokens,
+            "response_format": _response_format(schema, model),
+        }
+        usage = TokenUsage()
+        for attempt in (1, 2):
+            try:
+                completion = await client.chat.completions.create(**kwargs)
+            except groq.APIError as exc:
+                error = _map_error(exc)
+                if (
+                    isinstance(error, LLMInvalidRequestError)
+                    and error.provider_code == _JSON_VALIDATE_FAILED
+                    and attempt == 1
+                ):
+                    continue
+                if isinstance(error, LLMInvalidRequestError) and (
+                    error.provider_code == _JSON_VALIDATE_FAILED
+                ):
+                    raise ExtractionOutputError("The model's answer was not valid JSON.") from None
+                raise error from None
+            response = _normalize(completion)
+            usage = usage + response.usage
+            data = _parse_object(response.content)
+            if data is not None:
+                return StructuredResult(data=data, model=response.model or model, usage=usage)
+            logger.warning("extraction_invalid_json", provider="groq", attempt=attempt)
+        raise ExtractionOutputError("The model's answer was not valid JSON.")
+
     async def aclose(self) -> None:
         if self._client is not None:
             await self._client.close()
@@ -100,6 +180,51 @@ def _to_groq_message(message: LLMMessage) -> dict[str, Any]:
             for call in message.tool_calls
         ]
     return out
+
+
+def _user_content(parts: Sequence[ContentPart]) -> str | list[dict[str, Any]]:
+    if all(isinstance(part, TextPart) for part in parts):
+        return "\n\n".join(part.text for part in parts if isinstance(part, TextPart))
+    content: list[dict[str, Any]] = []
+    for part in parts:
+        if isinstance(part, TextPart):
+            content.append({"type": "text", "text": part.text})
+        else:
+            encoded = base64.b64encode(part.data).decode("ascii")
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{part.mime_type};base64,{encoded}"},
+                }
+            )
+    return content
+
+
+def _response_format(schema: OutputSchema, model: str) -> dict[str, Any]:
+    if model in STRICT_SCHEMA_MODELS:
+        return {
+            "type": "json_schema",
+            "json_schema": {"name": schema.name, "schema": schema.schema, "strict": True},
+        }
+    return {"type": "json_object"}
+
+
+def _parse_object(content: str | None) -> dict[str, Any] | None:
+    """The JSON object in ``content``, or None. Tolerates a leading <think> block and a
+    Markdown code fence, nothing else."""
+    if not content:
+        return None
+    text = _THINK_BLOCK.sub("", content).strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _to_groq_tool(tool: ToolDefinition) -> dict[str, Any]:

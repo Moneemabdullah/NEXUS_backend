@@ -1,5 +1,6 @@
 """Approval requests: created by the orchestrator, resolved only by an authenticated user."""
 
+import json
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,20 @@ class ApprovalConflictError(AppError):
     code = "approval_not_pending"
 
 
+def _json_default(value: Any) -> str:
+    isoformat = getattr(value, "isoformat", None)
+    return str(isoformat()) if callable(isoformat) else str(value)
+
+
+def normalize_preview(preview: dict[str, Any] | None) -> dict[str, Any] | None:
+    """JSON-safe copy of a preview (datetimes as ISO strings), secrets redacted, bounded."""
+    if preview is None:
+        return None
+    plain = json.loads(json.dumps(preview, default=_json_default))
+    bounded = sanitize(plain, max_string=1000, max_items=100)
+    return bounded if isinstance(bounded, dict) else None
+
+
 async def create_approval(
     session: AsyncSession,
     *,
@@ -40,7 +55,9 @@ async def create_approval(
     arguments: dict[str, Any],
     ttl: timedelta,
     now: datetime,
+    preview: dict[str, Any] | None = None,
 ) -> ApprovalRequest:
+    """``preview`` is the tool's server-computed ``approval_preview`` (never model text)."""
     approval = ApprovalRequest(
         user_id=user_id,
         conversation_id=conversation_id,
@@ -49,6 +66,7 @@ async def create_approval(
         arguments=arguments,
         status=ApprovalStatus.PENDING,
         expires_at=now + ttl,
+        preview=normalize_preview(preview),
     )
     session.add(approval)
     await session.flush()
@@ -194,6 +212,7 @@ class ApprovalService:
             timezone=profile.timezone if profile else self.settings.default_timezone,
             now=self.now,
             conversation_id=approval.conversation_id,
+            approval_id=approval.id,
         )
         outcome = await execute_tool(
             tool,

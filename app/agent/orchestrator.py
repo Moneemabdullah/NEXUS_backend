@@ -9,15 +9,19 @@ Safety properties:
 - Bounded by max iterations, max tool calls per turn and a turn timeout. On the last
   iteration tools are withheld so the model must answer in text.
 - Identical write calls within one turn run once (duplicate protection).
+- WRITE tools need approval once untrusted content entered the turn: a tool with
+  ``persist_output=False`` or ``returns_untrusted=True`` ran, or the caller passed
+  ``untrusted_context`` (policy rule 5).
 - Tools with ``persist_output=False`` (untrusted external content) give the model their full
   result in this turn only: ``TurnResult.new_messages`` (what gets stored and replayed in
   later turns) holds a stub with the same ``tool_call_id``, and arguments named in
   ``redact_args`` are replaced by a placeholder in the stored assistant tool calls.
 """
 
+import asyncio
 import json
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -25,16 +29,24 @@ from typing import Any
 
 from app.agent.activity import ActivityLogger
 from app.agent.approvals import create_approval
-from app.agent.executor import execute_tool
+from app.agent.context import UNTRUSTED_PROACTIVE_NOTICE, UNTRUSTED_REPLY_NOTE
+from app.agent.executor import MAX_TOOL_TIMEOUT_SECONDS, execute_tool
 from app.agent.policy import Decision, PermissionPolicy
-from app.agent.tools.base import ToolContext, persisted_arguments
+from app.agent.tools.base import ToolContext, ToolError, ToolSpec, persisted_arguments
 from app.agent.tools.registry import ArgumentValidationError, ToolRegistry
 from app.ai.errors import LLMInvalidRequestError
 from app.ai.provider import LLMProvider
 from app.ai.types import LLMMessage, LLMResponse, TokenUsage, ToolCall, ToolDefinition
+from app.core.logging import get_logger
 from app.models import ActivityType, AgentActivityStatus, AutonomyLevel
+from app.utils.redaction import redact_text
+
+logger = get_logger(__name__)
 
 NO_ANSWER = "I wasn't able to produce a response. Please try again."
+# Untrusted sources that are only NEXUS's own proactive notices or reply notes in the window.
+NOTICE_SOURCES = frozenset({UNTRUSTED_PROACTIVE_NOTICE, UNTRUSTED_REPLY_NOTE})
+OMITTED_PREVIEW = "preview not stored (it may quote untrusted content); see the approval request"
 _TOOL_LIMIT_MESSAGE = "Tool call limit reached for this message; no more tools will run."
 
 
@@ -117,13 +129,18 @@ class Orchestrator:
         ctx: ToolContext,
         autonomy: AutonomyLevel,
         activity: ActivityLogger,
+        untrusted_context: Iterable[str] = (),
     ) -> TurnResult:
+        """``untrusted_context`` names untrusted text already in ``messages`` before any tool
+        runs (e.g. a proactive briefing in the history, a reply note quoting item titles):
+        it counts like a tool that returned untrusted content (policy rule 5)."""
         conversation = list(messages)
         result = TurnResult(final_message="", new_messages=[], state=TurnState.COMPLETED)
         tools = self.registry.definitions()
         executed_writes: set[str] = set()
-        # Tools that returned untrusted external content in this turn (see policy rule 5).
-        untrusted: set[str] = set()
+        # Sources of untrusted external content in this turn (see policy rule 5): tools that
+        # returned it, plus what the context already holds.
+        untrusted: set[str] = set(untrusted_context)
         tool_calls_used = 0
 
         def event(kind: str, **data: Any) -> None:
@@ -276,7 +293,8 @@ class Orchestrator:
                 None,
             )
 
-        decision = self.policy.evaluate(tool, autonomy, untrusted_content=bool(untrusted))
+        sources = untrusted - NOTICE_SOURCES if tool.allowed_after_notices else untrusted
+        decision = self.policy.evaluate(tool, autonomy, untrusted_content=bool(sources))
         if decision.decision is Decision.DENY:
             await self._record_rejection(activity, tool.name, decision.reason)
             return (
@@ -288,6 +306,19 @@ class Orchestrator:
 
         arguments = args.model_dump(mode="json")
         if decision.decision is Decision.REQUIRE_APPROVAL:
+            preview: dict[str, Any] | None = None
+            if tool.approval_preview is not None:
+                preview_status, preview, preview_error = await self._preview(tool, args, ctx)
+                if preview_error is not None:
+                    # The action cannot succeed (missing scope, unknown item, ...): asking the
+                    # user to approve it would only produce a doomed approval.
+                    await self._record_rejection(activity, tool.name, preview_error)
+                    return (
+                        preview_status,
+                        {"status": "error", "error": preview_error},
+                        None,
+                        None,
+                    )
             approval = await create_approval(
                 ctx.session,
                 user_id=ctx.user_id,
@@ -296,6 +327,7 @@ class Orchestrator:
                 arguments=arguments,
                 ttl=self.approval_ttl,
                 now=self.now(),
+                preview=preview,
             )
             now = self.now()
             await activity.record(
@@ -310,17 +342,19 @@ class Orchestrator:
                 started_at=now,
                 completed_at=now,
             )
-            return (
-                ToolCallStatus.APPROVAL_REQUIRED,
-                {
-                    "status": "approval_required",
-                    "approval_id": str(approval.id),
-                    "action": approval.action,
-                    "message": "Not done yet. The user must approve this in NEXUS before it runs.",
-                },
-                approval.id,
-                None,
-            )
+            payload: dict[str, Any] = {
+                "status": "approval_required",
+                "approval_id": str(approval.id),
+                "action": approval.action,
+                "message": "Not done yet. The user must approve this in NEXUS before it runs.",
+            }
+            stored_payload: dict[str, Any] | None = None
+            if approval.preview is not None:
+                payload["preview"] = approval.preview
+                if not tool.persist_output:
+                    # The preview may quote untrusted content: this turn only, like results.
+                    stored_payload = {**payload, "preview": {"omitted": OMITTED_PREVIEW}}
+            return ToolCallStatus.APPROVAL_REQUIRED, payload, approval.id, stored_payload
 
         if tool.access == "write":
             key = f"{tool.name}:{json.dumps(arguments, sort_keys=True)}"
@@ -339,7 +373,7 @@ class Orchestrator:
         outcome = await execute_tool(
             tool, args, ctx, activity, default_timeout=self.limits.default_tool_timeout
         )
-        if not tool.persist_output and outcome.status == "succeeded":
+        if (not tool.persist_output or tool.returns_untrusted) and outcome.status == "succeeded":
             untrusted.add(tool.name)
         status = {
             "succeeded": ToolCallStatus.SUCCEEDED,
@@ -348,6 +382,43 @@ class Orchestrator:
         }[outcome.status]
         stored = None if outcome.content_persisted else outcome.to_persisted_payload()
         return status, outcome.to_model_payload(), None, stored
+
+    async def _preview(
+        self, tool: ToolSpec, args: Any, ctx: ToolContext
+    ) -> tuple[ToolCallStatus, dict[str, Any] | None, str | None]:
+        """Run ``tool.approval_preview`` under the tool's timeout, inside a SAVEPOINT so a
+        failure leaves the turn's transaction usable. Returns (status, preview, error)."""
+        assert tool.approval_preview is not None
+        timeout = min(
+            tool.timeout_seconds or self.limits.default_tool_timeout, MAX_TOOL_TIMEOUT_SECONDS
+        )
+        try:
+            async with ctx.session.begin_nested():
+                preview = await asyncio.wait_for(tool.approval_preview(ctx, args), timeout)
+        except ToolError as exc:
+            return ToolCallStatus.FAILED, None, redact_text(str(exc))
+        except TimeoutError:
+            return (
+                ToolCallStatus.TIMED_OUT,
+                None,
+                f"Preparing the approval did not finish within {timeout:g} seconds.",
+            )
+        except Exception as exc:  # unexpected bug or database error: never leak internals
+            # No traceback: a database error's message can hold bound parameters (titles).
+            logger.error("approval_preview_error", tool=tool.name, error_type=type(exc).__name__)
+            return (
+                ToolCallStatus.FAILED,
+                None,
+                "Preparing the approval failed due to an internal error.",
+            )
+        if preview is not None and not isinstance(preview, dict):
+            logger.error("approval_preview_invalid", tool=tool.name)
+            return (
+                ToolCallStatus.FAILED,
+                None,
+                "Preparing the approval failed due to an internal error.",
+            )
+        return ToolCallStatus.APPROVAL_REQUIRED, preview, None
 
     async def _record_rejection(
         self, activity: ActivityLogger, tool_name: str, reason: str

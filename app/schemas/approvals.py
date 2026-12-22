@@ -25,6 +25,9 @@ class ApprovalRead(BaseModel):
     resolved_at: datetime | None
     result: dict[str, Any] | None
     error_message: str | None
+    # Server-computed summary of what approving will do (local times, before -> after,
+    # conflicts, items to import). Titles inside it are user or external data.
+    preview: dict[str, Any] | None = None
 
 
 class ApprovalRejectRequest(BaseModel):
