@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from app.agent.prompts import SYSTEM_PROMPT, render_user_block
+from app.agent.prompts import CHANNEL_STYLE, SYSTEM_PROMPT, render_user_block
 from app.ai.types import LLMMessage, ToolCall
 from app.models import Message, MessageRole
 
@@ -77,16 +77,19 @@ class UserContext:
     display_name: str | None
     timezone: str
     has_profile: bool
+    channel: str = "api"
 
 
 def build_system_prompt(user: UserContext, now: datetime) -> str:
     local = now.astimezone(ZoneInfo(user.timezone))
-    return SYSTEM_PROMPT.format(
+    prompt = SYSTEM_PROMPT.format(
         now_local=local.isoformat(timespec="minutes"),
         weekday=local.strftime("%A"),
         timezone=user.timezone,
         user_block=render_user_block(user.display_name, user.has_profile),
     ).strip()
+    style = CHANNEL_STYLE.get(user.channel)
+    return f"{prompt}\n\n{style}" if style else prompt
 
 
 def build_context(

@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.orchestrator import ToolCallStatus, TurnState
-from app.models import ConversationStatus
+from app.models import ConversationChannel, ConversationStatus
 
 MAX_MESSAGE_CHARS = 8000
 
@@ -51,6 +51,7 @@ class ConversationRead(BaseModel):
     id: uuid.UUID
     title: str | None
     status: ConversationStatus
+    channel: ConversationChannel
     created_at: datetime
     updated_at: datetime
     last_message_at: datetime | None

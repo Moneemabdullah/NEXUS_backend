@@ -139,8 +139,15 @@ async def create_task(ctx: ToolContext, args: CreateTaskArgs) -> dict[str, Any]:
 # --- list_tasks ---------------------------------------------------------------------------
 
 
+PENDING_TASK_STATUSES = (TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED)
+
+
 class ListTasksArgs(_Args):
     status: TaskStatus | None = Field(default=None, description="Filter by status.")
+    pending: bool = Field(
+        default=False,
+        description="Only unfinished tasks (todo, in_progress, blocked). Ignored if status is set.",
+    )
     limit: int = Field(default=20, ge=1, le=50)
 
 
@@ -148,6 +155,8 @@ async def list_tasks(ctx: ToolContext, args: ListTasksArgs) -> dict[str, Any]:
     query = select(Task).where(Task.user_id == ctx.user_id)
     if args.status is not None:
         query = query.where(Task.status == args.status)
+    elif args.pending:
+        query = query.where(Task.status.in_(PENDING_TASK_STATUSES))
     query = query.order_by(Task.due_at.asc().nulls_last(), Task.created_at.desc()).limit(args.limit)
     tasks = (await ctx.session.scalars(query)).all()
     return {"count": len(tasks), "tasks": [_task_dict(t) for t in tasks]}

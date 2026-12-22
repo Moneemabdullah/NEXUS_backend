@@ -11,7 +11,13 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError, NotFoundError
-from app.models import Conversation, ConversationStatus, Message, MessageRole
+from app.models import (
+    Conversation,
+    ConversationChannel,
+    ConversationStatus,
+    Message,
+    MessageRole,
+)
 
 VISIBLE_ROLES = (MessageRole.USER, MessageRole.ASSISTANT)
 # How long a send waits for another in-flight turn on the same conversation before giving up.
@@ -36,8 +42,10 @@ class ConversationRepository:
         self.session = session
         self.user_id = user_id
 
-    async def create(self, title: str | None) -> Conversation:
-        conversation = Conversation(user_id=self.user_id, title=title)
+    async def create(
+        self, title: str | None, *, channel: ConversationChannel = ConversationChannel.API
+    ) -> Conversation:
+        conversation = Conversation(user_id=self.user_id, title=title, channel=channel)
         self.session.add(conversation)
         await self.session.flush()
         await self.session.refresh(conversation)

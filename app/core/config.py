@@ -1,5 +1,6 @@
 """Application settings, loaded from environment variables (and a local .env)."""
 
+import re
 from functools import lru_cache
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -10,6 +11,9 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 APP_VERSION = "0.1.0"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+OFFICIAL_TELEGRAM_API_URL = "https://api.telegram.org"
+# Telegram allows 1-256 chars of A-Z a-z 0-9 _ -; NEXUS requires at least 32.
+_WEBHOOK_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 
 class Settings(BaseSettings):
@@ -51,6 +55,28 @@ class Settings(BaseSettings):
 
     groq_max_retries: int = Field(default=1, ge=0, le=5)
 
+    # --- Telegram -------------------------------------------------------------------------
+    # Bot token from @BotFather. Never logged or returned.
+    telegram_bot_token: SecretStr | None = None
+    # Sent by Telegram in X-Telegram-Bot-Api-Secret-Token on every webhook call (1-256 chars,
+    # A-Z a-z 0-9 _ -). The webhook rejects every request while this is unset.
+    telegram_webhook_secret: SecretStr | None = None
+    # Public HTTPS URL of POST /api/v1/webhooks/telegram, used when registering the webhook.
+    telegram_webhook_url: str | None = None
+    telegram_api_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # Overridable for tests only; production always uses the official Bot API.
+    telegram_api_base_url: str = "https://api.telegram.org"
+    telegram_link_code_ttl_minutes: int = Field(default=10, ge=1, le=60)
+    # Abuse limits, counted from stored updates (no in-memory state on serverless).
+    telegram_max_updates_per_minute: int = Field(default=20, ge=1, le=600)
+    telegram_max_unlinked_updates_per_hour: int = Field(default=10, ge=1, le=600)
+
+    # --- Notifications ----------------------------------------------------------------------
+    notification_max_attempts: int = Field(default=3, ge=1, le=10)
+    # Retry-after values above this are not waited for inside a request; the notification
+    # stays queued with next_attempt_at for a later delivery run.
+    notification_max_inline_retry_seconds: float = Field(default=3.0, ge=0, le=30)
+
     # --- Agent execution limits ------------------------------------------------------------
     agent_max_iterations: int = Field(default=6, ge=1, le=20)
     agent_max_tool_calls_per_turn: int = Field(default=8, ge=1, le=50)
@@ -63,7 +89,15 @@ class Settings(BaseSettings):
     default_timezone: str = "Asia/Dhaka"
     approval_ttl_minutes: int = Field(default=60, ge=1, le=7 * 24 * 60)
 
-    @field_validator("groq_api_key", "api_auth_secret", "owner_email", mode="before")
+    @field_validator(
+        "groq_api_key",
+        "api_auth_secret",
+        "owner_email",
+        "telegram_bot_token",
+        "telegram_webhook_secret",
+        "telegram_webhook_url",
+        mode="before",
+    )
     @classmethod
     def _blank_secret_is_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
@@ -83,6 +117,23 @@ class Settings(BaseSettings):
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError(f"Unknown IANA timezone: {value}") from None
         return value
+
+    @property
+    def telegram_webhook_secret_ok(self) -> bool:
+        """Set, in Telegram's allowed charset, and long enough to resist guessing. A weak
+        secret is treated as not configured (the webhook rejects everything) rather than
+        failing startup."""
+        secret = self.telegram_webhook_secret
+        return secret is not None and bool(
+            _WEBHOOK_SECRET_PATTERN.fullmatch(secret.get_secret_value())
+        )
+
+    @property
+    def telegram_api_url(self) -> str:
+        """The official Bot API, except in tests (the token must never go anywhere else)."""
+        if self.environment == "test":
+            return self.telegram_api_base_url.rstrip("/")
+        return OFFICIAL_TELEGRAM_API_URL
 
     @property
     def dev_auth_active(self) -> bool:

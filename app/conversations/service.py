@@ -33,6 +33,7 @@ from app.models import (
     AgentActivityStatus,
     AutonomyLevel,
     Conversation,
+    ConversationChannel,
     Message,
     MessageRole,
     User,
@@ -118,9 +119,12 @@ class ConversationService:
         *,
         conversation_id: uuid.UUID | None = None,
         title: str | None = None,
+        channel: ConversationChannel = ConversationChannel.API,
     ) -> TurnOutcome:
+        """Run one turn. ``channel`` applies to a new conversation; an existing one keeps its
+        own channel, which also selects the reply style in the system prompt."""
         if conversation_id is None:
-            conversation = await self.repo.create(title or _title_from(content))
+            conversation = await self.repo.create(title or _title_from(content), channel=channel)
         else:
             conversation = await self.repo.get(conversation_id, for_update=True)
             if conversation.title is None:
@@ -136,6 +140,7 @@ class ConversationService:
                 conv_id,
                 conversation_id is None,
                 title or _title_from(content),
+                channel,
                 content,
                 started,
                 exc,
@@ -166,7 +171,9 @@ class ConversationService:
             conversation.id, self.settings.context_max_history_messages
         )
         messages = build_context(
-            user=UserContext(display_name, timezone, profile is not None),
+            user=UserContext(
+                display_name, timezone, profile is not None, channel=conversation.channel.value
+            ),
             history=history,
             user_message=content,
             now=started,
@@ -244,6 +251,7 @@ class ConversationService:
         conversation_id: uuid.UUID,
         is_new: bool,
         title: str,
+        channel: ConversationChannel,
         content: str,
         started: datetime,
         exc: AppError,
@@ -251,7 +259,9 @@ class ConversationService:
         """Keep the user's message and an audit record even though the turn failed."""
         try:
             if is_new:
-                conversation = Conversation(id=conversation_id, user_id=self.user_id, title=title)
+                conversation = Conversation(
+                    id=conversation_id, user_id=self.user_id, title=title, channel=channel
+                )
                 self.session.add(conversation)
                 await self.session.flush()
                 await self.session.refresh(conversation)

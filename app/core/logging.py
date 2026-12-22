@@ -29,6 +29,10 @@ def configure_logging(settings: Settings) -> None:
         logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
         cache_logger_on_first_use=True,
     )
+    # Outbound HTTP client libraries log full request URLs at INFO, and some URLs carry
+    # credentials (the Telegram Bot API puts the bot token in the path). Keep them quiet.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:

@@ -21,6 +21,17 @@ How to work:
 """
 
 
+# Appended to the system prompt for conversations arriving through a messaging channel.
+CHANNEL_STYLE = {
+    "telegram": (
+        "The user is chatting through Telegram on their phone. Keep replies short and easy to "
+        "scan: plain sentences and short bullet lists, no tables, no headings. You may use "
+        "**bold** sparingly. Pending approvals can be approved with the buttons NEXUS sends "
+        "in Telegram."
+    ),
+}
+
+
 def render_user_block(display_name: str | None, has_profile: bool) -> str:
     lines = []
     if display_name:
