@@ -20,12 +20,14 @@ from app.agent.tools.builtin import (
     CurrentDatetimeArgs,
     ListTasksArgs,
     NoArgs,
+    RescheduleTaskArgs,
     UpdateTaskStatusArgs,
     build_default_registry,
     create_task,
     get_current_datetime,
     get_user_profile,
     list_tasks,
+    reschedule_task,
     update_task_status,
 )
 from app.agent.tools.registry import ArgumentValidationError
@@ -85,6 +87,7 @@ def test_default_registry_has_the_builtin_tools() -> None:
         "create_task",
         "list_tasks",
         "update_task_status",
+        "reschedule_task",
     }
 
 
@@ -376,6 +379,52 @@ async def test_update_status_other_users_task_is_not_found(db_session: AsyncSess
 def test_update_status_argument_validation(raw: dict[str, Any]) -> None:
     registry = build_default_registry()
     tool = registry.get("update_task_status")
+    assert tool is not None
+    with pytest.raises(ArgumentValidationError):
+        registry.validate_arguments(tool, raw)
+
+
+# --- reschedule_task ----------------------------------------------------------------------
+
+
+async def test_reschedule_sets_and_clears_due(db_session: AsyncSession) -> None:
+    user = await _user(db_session)
+    task = await _task(db_session, user)
+    new_due = FIXED_NOW + timedelta(days=1)
+    result = await reschedule_task(
+        _ctx(db_session, user.id), RescheduleTaskArgs(task_id=task.id, due_at=new_due)
+    )
+    assert result["updated"] is True
+    assert _as_utc(result["task"]["due_at"]) == new_due
+    cleared = await reschedule_task(
+        _ctx(db_session, user.id), RescheduleTaskArgs(task_id=task.id, due_at=None)
+    )
+    assert _as_utc(cleared["previous_due_at"]) == new_due
+    assert cleared["task"]["due_at"] is None
+
+
+async def test_reschedule_other_users_task_is_not_found(db_session: AsyncSession) -> None:
+    ada = await _user(db_session)
+    bob = await _user(db_session, "bob@example.com")
+    task = await _task(db_session, bob)
+    with pytest.raises(ToolError, match=r"^Task not found\.$"):
+        await reschedule_task(
+            _ctx(db_session, ada.id),
+            RescheduleTaskArgs(task_id=task.id, due_at=FIXED_NOW),
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"task_id": str(uuid.uuid4())},
+        {"task_id": str(uuid.uuid4()), "due_at": "2026-12-23T09:00:00"},
+        {"task_id": "nope", "due_at": None},
+    ],
+)
+def test_reschedule_argument_validation(raw: dict[str, Any]) -> None:
+    registry = build_default_registry()
+    tool = registry.get("reschedule_task")
     assert tool is not None
     with pytest.raises(ArgumentValidationError):
         registry.validate_arguments(tool, raw)

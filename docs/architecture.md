@@ -280,6 +280,7 @@ cached per process (`app/agent/dependencies.py`).
 | `list_tasks` | read | `status?`, `pending` (bool, default false: only `todo`/`in_progress`/`blocked`; ignored when `status` is set), `limit` (1–50, default 20) | soonest due first |
 | `create_task` | write | `title`, `description?`, `priority`, `due_at?` (offset required), `estimated_minutes?`, `project_id?` | project must belong to the user |
 | `update_task_status` | write | `task_id`, `status` | sets/clears `completed_at`; another user's task is "not found" |
+| `reschedule_task` | write | `task_id`, `due_at` (offset required, or null to clear) | another user's task is "not found"; used by the Telegram ⏰ button |
 
 No built-in tool is `sensitive` or `admin` yet, and none sets `requires_approval`.
 

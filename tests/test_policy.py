@@ -87,4 +87,5 @@ def test_builtin_tools_under_default_autonomy() -> None:
     }
     assert suggest["create_task"] is Decision.REQUIRE_APPROVAL
     assert suggest["update_task_status"] is Decision.REQUIRE_APPROVAL
+    assert suggest["reschedule_task"] is Decision.REQUIRE_APPROVAL
     assert suggest["list_tasks"] is Decision.ALLOW

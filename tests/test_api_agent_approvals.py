@@ -88,6 +88,7 @@ async def test_tools_lists_builtin_tools_with_schemas(factory: Factory) -> None:
         "get_current_datetime",
         "get_user_profile",
         "list_tasks",
+        "reschedule_task",
         "update_task_status",
     ]
     by_name = {t["name"]: t for t in tools}

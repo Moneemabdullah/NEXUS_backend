@@ -137,6 +137,7 @@ def test_default_registry_has_builtin_tools() -> None:
         "get_current_datetime",
         "get_user_profile",
         "list_tasks",
+        "reschedule_task",
         "update_task_status",
     }
     for definition in registry.definitions():

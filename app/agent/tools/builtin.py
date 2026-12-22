@@ -187,6 +187,29 @@ async def update_task_status(ctx: ToolContext, args: UpdateTaskStatusArgs) -> di
     return {"updated": True, "previous_status": previous.value, "task": _task_dict(task)}
 
 
+# --- reschedule_task ----------------------------------------------------------------------
+
+
+class RescheduleTaskArgs(_Args):
+    task_id: uuid.UUID
+    due_at: AwareDatetime | None = Field(
+        description="New due date-time in ISO 8601 with a UTC offset, or null to clear it."
+    )
+
+
+async def reschedule_task(ctx: ToolContext, args: RescheduleTaskArgs) -> dict[str, Any]:
+    task = await ctx.session.scalar(
+        select(Task).where(Task.id == args.task_id, Task.user_id == ctx.user_id)
+    )
+    if task is None:  # also the answer for another user's task: no existence leak
+        raise ToolError("Task not found.")
+    previous = _iso(task.due_at)
+    task.due_at = args.due_at
+    await ctx.session.flush()
+    await ctx.session.refresh(task)
+    return {"updated": True, "previous_due_at": previous, "task": _task_dict(task)}
+
+
 # --- registry -----------------------------------------------------------------------------
 
 BUILTIN_TOOLS: tuple[ToolSpec, ...] = (
@@ -235,6 +258,15 @@ BUILTIN_TOOLS: tuple[ToolSpec, ...] = (
         permission=PermissionLevel.WRITE,
         access="write",
         action_label="Update a task's status",
+    ),
+    ToolSpec(
+        name="reschedule_task",
+        description="Change or clear the due date of one of the user's tasks.",
+        args_model=RescheduleTaskArgs,
+        handler=reschedule_task,
+        permission=PermissionLevel.WRITE,
+        access="write",
+        action_label="Reschedule a task",
     ),
 )
 

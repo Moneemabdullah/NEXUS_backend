@@ -414,7 +414,7 @@ Response `200 OK`: a list (not paginated) of:
 | `parameters` | object | JSON Schema of the arguments. |
 
 Current tools: `create_task` (write), `get_current_datetime` (read), `get_user_profile`
-(read), `list_tasks` (read), `update_task_status` (write).
+(read), `list_tasks` (read), `reschedule_task` (write), `update_task_status` (write).
 
 ### `GET /api/v1/agent/activity`
 
@@ -580,7 +580,13 @@ Calls Telegram `setWebhook` with the configured `TELEGRAM_WEBHOOK_URL`, the
 
 Body optional (unknown fields rejected): `{"drop_pending_updates": false}`.
 
-Response `200 OK`: `{"registered": true, "url": "https://<domain>/api/v1/webhooks/telegram"}`.
+After a successful `setWebhook` it also sets the bot's command menu (Telegram's "/" Menu
+button) with `setMyCommands`: `tasks`, `today`, `briefing`, `new`, `status`, `help`,
+`unlink`. This step is best-effort: if it fails the registration still succeeds and
+`commands_registered` is `false` (re-run the endpoint to retry).
+
+Response `200 OK`:
+`{"registered": true, "url": "https://<domain>/api/v1/webhooks/telegram", "commands_registered": true}`.
 
 Errors: `503 telegram_not_configured` (any of the three variables missing,
 `details.missing`; or the secret is not 32–256 chars of `A-Z a-z 0-9 _ -`,
