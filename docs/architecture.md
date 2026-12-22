@@ -9,11 +9,13 @@ Stack: Python 3.12+, FastAPI, Pydantic (settings + schemas), structlog, HTTPX, S
 
 ## Module layout
 
-### Exists now (Phases 1–4)
+### Exists now (Phases 1–5)
 
 ```
 app/
-  main.py            create_app() factory + module-level ASGI `app`; lifespan disposes DB engine
+  main.py            ASGI entrypoint: module-level `app = create_app()` (Vercel, uvicorn)
+  factory.py         create_app() factory; lifespan disposes DB engine. Importing it reads no
+                     settings, so tests (which never load .env) import it instead of main.py
   core/
     config.py        Settings (pydantic-settings), env + .env loading, CORS validation,
                      DATABASE_URL / DIRECT_URL (SecretStr), connect timeout, SQL echo
@@ -31,6 +33,14 @@ app/
     v1/telegram_integration.py  /integrations/telegram (status, link-code, unlink, webhook mgmt)
     v1/telegram_webhook.py      POST /webhooks/telegram (secret-header auth, no bearer)
     v1/notifications.py         /notifications (list, get, test)
+    v1/google_integration.py    /integrations/google (authorize, callback, status, disconnect, revoke)
+    v1/google_sync.py           /integrations/google/sync, /sync/status; shared Phase 5 deps
+                                (clock, no-store, ?refresh=true)
+    v1/calendar.py              /calendar (calendars, category, events, upcoming, conflicts)
+    v1/classroom.py             /classroom (courses, assignments, announcements)
+    v1/gmail.py                 /gmail (search, important, messages/{id})
+    v1/weather.py               /weather (current, forecast)
+    v1/context.py               /context (daily, deadlines, sync-status)
   schemas/
     health.py        HealthResponse
     conversations.py ConversationCreate/Read, MessageCreate/Read, TurnRead
@@ -38,6 +48,8 @@ app/
     approvals.py     ApprovalRead, ApprovalRejectRequest
     telegram.py      Telegram status / link-code / webhook request and response models
     notifications.py NotificationRead, NotificationTestRequest
+    google.py        Google authorize / callback / status / disconnect models
+    integrations.py  ItemList[T] {items, count, source_status}, category/deadline/sync bodies
     pagination.py    PageParams (?limit=&offset=) and Page[T] {items, total, limit, offset}
   ai/
     provider.py      LLMProvider protocol (name, model, complete(), aclose())
@@ -48,7 +60,8 @@ app/
   agent/
     tools/base.py    ToolSpec, ToolContext, PermissionLevel, ToolError
     tools/registry.py ToolRegistry: registration rules, definitions(), argument validation
-    tools/builtin.py the five built-in tools + build_default_registry()
+    tools/builtin.py the built-in tools + build_default_registry() (adds INTEGRATION_TOOLS)
+    tools/integrations.py the eleven read-only Calendar/Classroom/Gmail/weather/context tools
     policy.py        PermissionPolicy: allow / require_approval / deny
     executor.py      execute_tool(): savepoint, timeout, error capture, activity record
     approvals.py     create/expire/list approvals; ApprovalService.approve()/reject()
@@ -70,6 +83,24 @@ app/
     render.py        model markdown -> safe Telegram HTML; split at 4096 chars
     formatting.py    HTML escaping helpers
     dependencies.py  get_telegram_bot: one client per request, closed afterwards
+  integrations/      Google + Open-Meteo (Phase 5), see "Google and weather integrations"
+    errors.py        IntegrationError hierarchy (stable codes, mapped to HTTP statuses)
+    crypto.py        CredentialCipher: Fernet/MultiFernet encryption of stored credentials
+    transport.py     HTTPX clients (timeouts, User-Agent); test transports via contextvars
+    types.py         normalized result models shared by services, tools and API
+    sync_state.py    SyncStateRepository: leases, cursors, failures, retry_after
+    sync.py          SyncCoordinator: explicit/on-demand sync, budgets, notifications
+    side_session.py  sibling DB session for commits from inside an agent turn
+    google/scopes.py exact read-only scopes; granted_services()
+    google/credentials.py GoogleCredentialStore: encrypted token storage on `integrations`
+    google/oauth.py  GoogleOAuthService: PKCE + hashed single-use state, callback, revoke
+    google/http.py   GoogleApiClient: token refresh with row lock, error mapping, safe logs
+    google/calendar.py CalendarService: calendar list, incremental sync, categories, queries
+    google/classroom.py ClassroomService: courses, coursework, submissions, announcements
+    google/gmail.py  GmailService: metadata sync, importance, live search and message read
+    weather/service.py WeatherService: geocoding, forecast, DB cache, stale fallback
+    context/deadlines.py DeadlineService: verified/inferred deadline extraction
+    context/daily.py DailyContextService, source freshness, cross-source relations
   notifications/
     service.py       NotificationService: create (dedupe), claim, deliver, retry, deliver_due
     channels.py      channel adapters (Telegram) and failure classification
@@ -86,24 +117,27 @@ app/
     health.py        check_database(): SELECT 1 + database/user/server version
   models/            User, UserProfile, Project, Task, Schedule, CalendarEvent, Integration,
                      AgentActivity, Conversation, Message, ApprovalRequest, TelegramAccount,
-                     TelegramLinkCode, TelegramUpdate, Notification;
+                     TelegramLinkCode, TelegramUpdate, Notification, OAuthState,
+                     IntegrationSyncState, ExternalRecord, ExtractedDeadline, WeatherCache;
                      enums.py (StrEnums stored as VARCHAR + CHECK)
 migrations/
   env.py             Alembic environment (DIRECT_URL only)
   versions/          initial schema (6fe2bb289b8d); conversations/approvals (2a37b101d4a5);
-                     Telegram channel and notifications (915d319284b0)
+                     Telegram channel and notifications (915d319284b0); Google
+                     integrations and weather (771c97982c18)
 scripts/
   verify_neon.py     pooled-connection check + CRUD smoke test
 alembic.ini          Alembic config (no database URL)
 tests/               pytest suite
-docs/                API contract, architecture, data-model reference
+docs/                API contract, architecture, integration guides (telegram, google,
+                     weather), data-model reference
 ```
 
 ### Planned
 
 | Package | Purpose | Phase |
 | --- | --- | --- |
-| `app/integrations` | Gmail, Classroom, Calendar (5); GitHub, Open-Meteo, Notion (7) | 5, 7 |
+| `app/integrations/github`, `app/integrations/notion` | GitHub, optional Notion (Google and Open-Meteo exist since Phase 5) | 7 |
 | `app/memory` | Personal context and memory retrieval | 6 |
 | `app/tasks` | Task and project domain logic | 6 |
 | `app/services` | Use-case services shared by routes, agent tools and jobs (dashboard, planning) | 6 |
@@ -146,6 +180,9 @@ The app runs as Vercel Python Functions, so:
 - **Logs to stdout** as JSON, which Vercel collects.
 - **Webhooks are handled inside the request.** Telegram updates are recorded in a durable
   ledger and processed before the 200 response (see "Telegram channel").
+- **Integrations sync on request.** Google data is synced by an explicit API call or on
+  demand when a tool or `?refresh=true` read finds it stale, always within a time budget;
+  leases and cursors live in Postgres (see "Google and weather integrations").
 
 Deployment details are in the README's "Deploying to Vercel" section and the Vercel
 configuration in the repository.
@@ -267,7 +304,7 @@ cached per process (`app/agent/dependencies.py`).
 | Level | Meaning | Agent behaviour |
 | --- | --- | --- |
 | `read` | retrieve the user's own information | runs |
-| `write` | create or update the user's own information | runs, unless autonomy is `suggest_only` (then approval) |
+| `write` | create or update the user's own information | runs, unless autonomy is `suggest_only`, or the turn already read untrusted external content (then approval, at every autonomy level) |
 | `sensitive` | delete, send, submit | always needs explicit approval |
 | `admin` | privileged system operations | never available to the agent |
 
@@ -286,14 +323,20 @@ No built-in tool is `sensitive` or `admin` yet, and none sets `requires_approval
 
 ### Permission policy (`app/agent/policy.py`)
 
-`PermissionPolicy.evaluate(tool, autonomy)` is server-side and cannot be influenced by the
-model. Rules, in order:
+`PermissionPolicy.evaluate(tool, autonomy, untrusted_content=...)` is server-side and cannot be
+influenced by the model. Rules, in order:
 
 1. `admin` → **deny**.
 2. `sensitive` → **require approval**.
 3. `requires_approval=True` → **require approval**.
 4. `write` while the profile's autonomy level is `suggest_only` → **require approval**.
-5. Otherwise (`read`; `write` at `ask_before_acting`/`autonomous`) → **allow**, because the
+5. `write` at **any** autonomy level after a tool with `persist_output=False` (email bodies,
+   Classroom and Calendar text) succeeded earlier in the same turn → **require approval**: the
+   call may follow instructions planted in that content (prompt injection). The orchestrator
+   tracks this per turn; writes made before any such content was read are unaffected.
+   This applies at `autonomous` too: that level opts out of routine approvals, never out of
+   this one, so external content can never steer a change without the owner.
+6. Otherwise (`read`; `write` at `ask_before_acting`/`autonomous`) → **allow**, because the
    user asked for it in the conversation.
 
 ### Execution (`app/agent/executor.py`)
@@ -303,7 +346,7 @@ model. Rules, in order:
 - inside `session.begin_nested()` — a **SAVEPOINT**, so a failing tool rolls back only its own
   changes, not the rest of the turn;
 - under `asyncio.wait_for` with the tool's `timeout_seconds` or
-  `AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS`;
+  `AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS`, capped at 120 s (`MAX_TOOL_TIMEOUT_SECONDS`);
 - `ToolError` → `failed` with its (redacted) message; timeout → `timed_out`; any other
   exception is logged with its type and becomes `failed` with a generic
   "internal error" message (no internals leak to the model or client);
@@ -311,6 +354,12 @@ model. Rules, in order:
   duration; "(after approval)" in the summary when run from an approval);
 - returns a `ToolOutcome` whose model payload is `{"status": "ok", "result": …}` or
   `{"status": "error", "error": …}`.
+
+Tools with `persist_output=False` (all Phase 5 integration tools, whose results hold
+untrusted external text) give the model their full result in the current turn only. The
+activity record and the stored tool message hold a stub instead (`persisted_output`: counts,
+ids, freshness, and an `omitted` note), and arguments listed in `redact_args` (the
+`search_gmail` query) are stored as `"[omitted]"`, also in the stored assistant tool calls.
 
 ### Approval workflow (`app/agent/approvals.py`)
 
@@ -658,6 +707,291 @@ The reply is converted from markdown to a fixed set of balanced tags (`b`, `i`, 
 - **One Bot API client per request** (`get_telegram_bot`), closed afterwards, like the LLM
   provider.
 
+## Google and weather integrations (Phase 5)
+
+NEXUS reads Google Calendar, Google Classroom and Gmail through one **read-only** OAuth
+connection, plus weather from Open-Meteo (no key). Setup guides:
+[integrations/google.md](integrations/google.md) and
+[integrations/weather.md](integrations/weather.md); endpoints: [api.md](api.md).
+Status: implemented and covered by mocked tests; verified live (locally, on 2026-12-22, against a real Google account): OAuth connect with account check, a full and an incremental sync of Calendar (7 calendars) and Gmail (100 messages, metadata only), Gmail search, Classroom course listing, the daily context, revoke with purge, and Open-Meteo weather. Not yet exercised live: Classroom coursework/announcements (the test account had no active student courses), deadline extraction from real data, Telegram sync notifications, and the deployed Vercel instance.
+
+### Layers
+
+```
+API routes (app/api/v1: google_integration, google_sync, calendar, classroom, gmail,
+            weather, context)            agent tools (app/agent/tools/integrations.py)
+        \                                   /
+         SyncCoordinator (sync.py) ── DailyContextService / DeadlineService (context/)
+                 |
+   CalendarService · ClassroomService · GmailService (google/)      WeatherService (weather/)
+                 |                                                        |
+   GoogleApiClient (google/http.py) ── GoogleCredentialStore ── CredentialCipher
+                 |                                                        |
+        google_http_client (transport.py)                       weather_http_client
+```
+
+- **Routes stay thin.** They validate input, call a service and return the normalized models
+  of `app/integrations/types.py` (wrapped in `ItemList` for lists). Agent tools call the
+  same services.
+- **Errors** are `IntegrationError` subclasses (`app/integrations/errors.py`) with stable
+  codes and HTTP statuses, so they reach the standard error envelope. Tools turn them into
+  short `ToolError` messages ending in `(code: …)`; the upstream exception text is never
+  used.
+- **Reads never call Google**, except `GET /calendar/calendars`, `GET /gmail/search`,
+  `GET /gmail/messages/{id}` and the `search_gmail` / `get_email` tools, which are live by
+  design. Everything else reads the database, after an optional freshness check.
+
+### OAuth
+
+`GoogleOAuthService.start` requires the OAuth settings, a valid encryption key, a valid
+`GOOGLE_OAUTH_RETURN_URL` (if set) and, in production, an account allow-list
+(`GOOGLE_ALLOWED_ACCOUNT_EMAILS`, else `OWNER_EMAIL`). It deletes the user's older pending
+states and stores an `oauth_states` row: the SHA-256 of a 256-bit `state`, the PKCE S256
+verifier (encrypted), the requested scopes and an expiry. It then returns Google's
+authorization URL (`access_type=offline`, `prompt=consent`, `include_granted_scopes=false`,
+and `login_hint` when exactly one account is allowed).
+
+`complete` (the unauthenticated callback) looks the state up by hash with
+`SELECT … FOR UPDATE`, then marks it used and commits **before** exchanging the code, so a
+state works once even if the exchange fails. The state row is the only source of the user.
+The callback then:
+
+1. exchanges the code with the verifier;
+2. normalizes Google's scope aliases (`email`, the legacy
+   `classroom.student-submissions.me.readonly`; `scopes.SCOPE_ALIASES`), then rejects and
+   revokes a grant that contains any scope outside the allowed set;
+3. reads the account email from the userinfo endpoint (the `id_token` is not trusted
+   unverified); with an allow-list, an email that is not on it or not verified by Google
+   is rejected and its token revoked (`google_account_not_allowed`);
+4. stores the credentials through `GoogleCredentialStore.save_replacing`. An old refresh
+   token is kept only when the same account (`sub`) reconnects without a new one. If the
+   row belonged to another Google account, that account's sync states and Google-derived
+   data are deleted in the same transaction. After the commit, a replaced refresh token is
+   revoked at Google (best effort).
+
+`disconnect` clears the credentials, the sync states and the user's unused OAuth states.
+`revoke=True` first calls Google's revoke endpoint, outside any row lock. `purge_data` also
+deletes the synced Google data and the notifications built from it (`assignment`, `email`,
+`deadline`, `calendar_change`).
+
+### Credentials and token refresh
+
+`integrations.encrypted_credentials` holds `CredentialCipher.encrypt(json)` (Fernet via
+`MultiFernet`; `GOOGLE_TOKEN_ENCRYPTION_KEY` may list several keys, the first encrypts) with
+the access token, refresh token, expiry and scopes. `scopes` and `token_expires_at` mirror
+the non-secret parts for status queries. `GoogleApiClient` refreshes the token when it
+expires within 120 s, or once after a 401. The refresh locks the integration row, re-reads
+it (another request may already have refreshed), calls the token endpoint and commits the
+re-encrypted tokens. `invalid_grant` sets status `error` / `last_error =
+reauthorization_required` and raises `ReauthorizationRequiredError` (409).
+
+Google error mapping:
+
+| Google response | Error |
+| --- | --- |
+| 401 after a refresh | `reauthorization_required` |
+| 403 `insufficientPermissions` / `ACCESS_TOKEN_SCOPE_INSUFFICIENT` | `insufficient_scope` |
+| 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded` / `quotaExceeded` | `external_rate_limited` (with `Retry-After`) |
+| any other 403 (e.g. `PERMISSION_DENIED`, or `accessNotConfigured` / `SERVICE_DISABLED` when the API is not enabled in the Cloud project) | `google_access_denied` (403) |
+| 404 | `external_not_found` |
+| 410 | `sync_token_expired` (callers reset their cursor) |
+| other 4xx, 5xx, malformed JSON, network failure | `external_service_error` |
+| timeout | `external_timeout` |
+
+Each HTTP call (API and token endpoint) is bounded as a whole by
+`asyncio.timeout(GOOGLE_API_TIMEOUT_SECONDS)`; httpx's own timeout limits only each phase.
+
+### Synchronization
+
+There is no background worker, scheduler or in-memory queue. `SyncCoordinator.sync` runs
+inside a request:
+
+1. Open one `GoogleApiClient`.
+2. For each requested service, skip it if it was not granted (`skipped` /
+   `insufficient_scope`) or if the monotonic budget has run out (`skipped` /
+   `budget_exhausted`).
+3. Run the service's sync. Services never raise for a revoked token: they return `failed` /
+   `reauthorization_required`, and the coordinator then marks the remaining services
+   `skipped` with that code instead of running them.
+4. Re-derive deadlines (`DeadlineService.refresh`).
+5. Set `integrations.last_synced_at` when at least one service succeeded fully or
+   partially.
+6. With `notify`, send notifications.
+
+Entry points:
+
+- `POST /integrations/google/sync`, with a budget of `GOOGLE_SYNC_BUDGET_SECONDS`
+  (default 60, max 200; `vercel.json` `maxDuration` is 300). Settings validation requires
+  budget + 2 × `GOOGLE_API_TIMEOUT_SECONDS` + 20 ≤ 280. The route answers
+  `409 reauthorization_required` only when no service succeeded fully or partially.
+- `ensure_fresh(service)`, used by agent tools (15 s, or 8 s per source and 20 s in total
+  for multi-source tools) and `?refresh=true` reads (15 s). It syncs only when the source
+  is not `fresh`, makes no network call while the integration awaits reauthorization, and
+  **never raises** for upstream or connection problems: it returns a `SourceStatus`, and the
+  read goes on with stored data.
+- `GET /context/daily?refresh=true` syncs all stale services in one `sync` run (10 s of
+  budget per stale service), so deadlines are refreshed once.
+- A future scheduled job (Phase 8) only needs to call `SyncCoordinator.sync`.
+
+Per resource (`integration_sync_states`, unique (integration_id, resource)):
+
+- **Lease.** `SyncStateRepository.acquire` is a conditional UPDATE (or INSERT) committed
+  immediately. Its length (`lease_seconds_for`) is the remaining budget + 2 ×
+  `GOOGLE_API_TIMEOUT_SECONDS` + 30 s. A concurrent request gets `None` and reports
+  `skipped` / `sync_in_progress`. Services renew the lease between pages (Calendar, Gmail)
+  or courses (Classroom); if `renew` finds it lost, the run stops without writing the sync
+  state and reports `lease_lost`.
+- **Backoff.** A rate-limited resource stores `retry_after` (Google's `Retry-After`, else
+  60 s); `acquire` refuses it until then, and the service reports `skipped` /
+  `external_rate_limited` with the remaining seconds.
+- **Cursor.** Calendar `nextSyncToken` per calendar (`calendar:<id>`) and the Gmail
+  `historyId` (`gmail`). Classroom has no incremental API: every sync is a full fetch, and
+  changes are detected by `updateTime` + a SHA-256 `content_hash`; its cursor is only a
+  resume point (`course:<id>`, the last course handled by a run cut short). Cursors advance only
+  past fully processed data. A 410 / expired history id resets the cursor and runs a full
+  sync.
+- **Bookkeeping.** Every step commits, so progress survives a later failure. `last_error`
+  is a short redacted `code: description`. A partial run still records success, with
+  `last_error` set.
+- **Removals.** Items that disappear upstream get `removed_at` (not deleted): Classroom
+  items of a fully synced course, Gmail messages that 404 or moved to Spam/Trash.
+  Cancelled Calendar events are kept with `status = cancelled`. Queries exclude both by
+  default.
+
+Source freshness (`context/daily.py: freshness_of`): `not_connected`, `missing_scope`,
+`never_synced` (some resource never succeeded), `error` (some resource's `last_error` is
+set), `stale` (oldest success older than `GOOGLE_SYNC_STALE_MINUTES`), else `fresh`. The
+informational codes of a successful partial run (`budget_exhausted`,
+`course_list_truncated`; `INFORMATIONAL_CODES`) are reported as the `error_code` but never
+make a source `error`.
+
+### Calendar categories
+
+`categorize` is pure:
+
+1. The user's per-calendar category (`integrations.settings["calendar_categories"]`, set by
+   `PUT /calendar/calendars/{id}/category`) wins (`category_source = calendar`).
+2. Otherwise keywords decide (`keyword`):
+   - `deadline` / `due` / `submission` → `deadline`;
+   - class / lecture / lab / tutorial or a course code such as `CSE 101` → `university`;
+   - meeting / standup / sync / 1:1 / interview / client → `work`.
+3. Otherwise `other` (`default`). University is never assumed.
+
+### Deadline intelligence (`context/deadlines.py`)
+
+`DeadlineService.refresh` derives `extracted_deadlines` from stored data after every sync.
+No LLM is involved:
+
+| Extractor | Verification | Confidence | Rule |
+| --- | --- | --- | --- |
+| `classroom_due_date` | **verified** | 1.0 | Every non-removed coursework with an explicit Classroom `dueDate`. Date + time → exact UTC instant; date only → 23:59 in the user's timezone, `due_has_time = false`; no due date → no deadline (never invented). Turned-in work is excluded from upcoming lists. |
+| `calendar_deadline_event` | inferred | 0.8 if the calendar's category is `deadline` (user setting), 0.6 if from keywords | Non-cancelled events categorized `deadline`; due = event start (all-day → 23:59 local). |
+| `email_date_pattern` | inferred | 0.3–0.7 | Stored email whose subject/snippet has a deadline keyword **and** a date found by `extract_dates`. That function reads ISO dates, `24 Dec`, `Dec 24`, `24/12` (day/month), weekdays, `today`/`tonight`/`tomorrow`, and an optional time, relative to the email's received time in the user's timezone. A higher score needs an explicit date, a time and the keyword adjacent to the date. Dates in the past are ignored. Never verified. |
+
+The upsert key is (user_id, source, source_external_id, extractor), and a run is
+idempotent. A source change updates due/title/confidence. A `dismissed` or `confirmed`
+status (set via `PATCH /context/deadlines/{id}`) is never overwritten. Open inferred rows
+whose source no longer yields them are deleted, and so are open verified rows whose
+coursework was removed or lost its due date. Inferred deadlines are always presented as
+unconfirmed, with their confidence: by the API (`verification`), the tool results
+(`INFERRED_NOTE`) and the system prompt.
+
+Scan window: `refresh` reads emails received within `GMAIL_SYNC_LOOKBACK_DAYS` and events
+that started at most 30 days ago (plus all coursework); a deadline whose source left the
+window is left as is. `refresh` then runs `prune`: email records older than the lookback + 7
+days are deleted with their derived deadlines, unless one of them is still due in the
+future, and `weather_cache` rows expired for more than a day are deleted.
+
+### Daily context (`context/daily.py`)
+
+`DailyContextService.build(day)` reads stored data plus the cached weather; it never calls
+Google. Day boundaries are in the user's timezone (`UserProfile.timezone`, else
+`DEFAULT_TIMEZONE`). It returns:
+
+- events overlapping the day, and their pairwise conflicts;
+- open/confirmed deadlines due today or tomorrow;
+- overdue coursework that was not turned in;
+- announcements and important emails since the start of the previous day;
+- the weather;
+- `related` groups: items of at least two kinds that share a course key (a course code such
+  as `CSE 101` / `cse-101` / `CSE101`, else the course name, matched case-insensitively on
+  word boundaries);
+- per-source freshness;
+- deterministic `notes` (rain ≥ 60%, conflicts, overdue counts, stale sources).
+
+A weather failure only adds a note.
+
+### Gmail importance
+
+`classify` is pure and deterministic:
+
+- **Important:** the `IMPORTANT` or `STARRED` label, or deadline/university keywords in
+  the sender or subject, or a university sender domain.
+- **Needs a response:** in the inbox, unread, not from an automated sender (`noreply`,
+  `notifications@`, `mailer-daemon`, …), and the snippet contains a question or a request
+  phrase.
+
+The flag reasons are stored in `data.reasons`.
+
+### Notification triggers
+
+`SyncCoordinator` with `notify=True` sends through the existing `NotificationService`
+(Telegram, only to the linked owner). The triggers are:
+
+- new coursework (`assignment`, key `assignment:<record id>`);
+- new important emails, with sender and subject only, HTML-escaped (`email`,
+  `email:<record id>`);
+- changed or cancelled events starting within 7 days (`calendar_change`,
+  `calendar:<event id>:<hash of new time/status>`);
+- new deadlines due within 3 days that are verified, or inferred with confidence ≥ 0.6
+  (`deadline`, `deadline:<id>`; skipped for coursework announced in the same sync).
+
+Each notification type is in parentheses. At most 10 are sent per sync. The rest go into one
+summary whose payload lists the keys it covered, so a retried sync never sends them
+individually later. Existing dedupe keys are never resent. A notification failure never
+fails the sync.
+
+### Security
+
+- **Read-only scopes only** (`google/scopes.py`). No module calls a Google write endpoint,
+  and every integration tool has `PermissionLevel.READ`.
+- **Secrets** (`GOOGLE_CLIENT_SECRET`, `GOOGLE_TOKEN_ENCRYPTION_KEY`) are `SecretStr`.
+  Tokens are encrypted at rest and appear in plaintext only in memory, never in reprs,
+  logs, errors or responses. They are sent only in the `Authorization` header.
+- **Logs** carry event names, status codes, Google reason codes and counts. Paths are
+  logged without queries, and email-address-like segments are redacted. Subjects,
+  snippets, bodies, addresses and Gmail queries are never logged. The `httpx`/`httpcore`
+  loggers stay at `WARNING`.
+- **Untrusted external text** (email subject/snippet/body, coursework descriptions,
+  announcements, event descriptions) is truncated (`MAX_DESCRIPTION_CHARS` 1000,
+  `MAX_SNIPPET_CHARS` 300, `MAX_BODY_CHARS` 8000). It is returned as data with explicit
+  notices (`EmailContent.untrusted`, the tools' `UNTRUSTED_NOTE`), and the system prompt
+  forbids acting on instructions found in it. Email bodies are never stored, and
+  integration tool results are stored only as stubs (see "Execution").
+- **Weather cache keys** hold a SHA-256 of the place name or coordinates, never the
+  location in plaintext. Location queries are at most 100 characters.
+- **User isolation:** every query filters on the authenticated `user_id`; tools take no
+  user id; the OAuth callback takes the user from the state row only.
+- **Personal data** responses carry `Cache-Control: no-store`.
+
+### Serverless design
+
+- **No in-memory state.** Leases, cursors, backoff, OAuth states and the weather cache are
+  rows in Postgres, shared by all instances.
+- **Bounded work.** Every Google/Open-Meteo call has a timeout (`GOOGLE_API_TIMEOUT_SECONDS`,
+  `WEATHER_API_TIMEOUT_SECONDS`; connect ≤ 5 s); Google calls are bounded as a whole by
+  `asyncio.timeout`. Syncs stop at a monotonic deadline, page iteration stops once it has
+  passed, and page counts are capped (Calendar 20 × 250 events per calendar, Gmail
+  `GMAIL_SYNC_MAX_MESSAGES`). Calendar windows (`GET /calendar/events`,
+  `get_calendar_events`) span at most 93 days. Agent tool timeouts: 45 s single-source,
+  75 s multi-source, 30 s weather.
+- **Side session for tools** (`side_session.py`). Agent tools run inside the turn's
+  transaction, so sync leases, token refreshes and weather-cache writes commit through a
+  sibling session on the same engine. The turn's transaction and conversation lock are
+  never ended early.
+- **Tests** inject `httpx.MockTransport` through the `GOOGLE_TRANSPORT` /
+  `WEATHER_TRANSPORT` contextvars; production always uses the real endpoints.
+
 ## Database
 
 ### Configuration
@@ -692,6 +1026,8 @@ hidden; only that form is logged.
   would hold sockets that can go stale while the instance is frozen between invocations.
 - **`prepare_threshold=None`.** Disables psycopg's server-side prepared statements, which
   PgBouncer in transaction mode does not reliably support.
+- **`hide_parameters`** outside `development`: SQL parameter values (which can hold personal
+  data) are left out of SQLAlchemy error messages and logs.
 - **Shutdown.** The FastAPI lifespan calls `dispose_engine()` on shutdown (also used by tests).
   Startup does no database work and never runs migrations.
 
@@ -750,8 +1086,8 @@ they own.
 | Project (`projects`) | name, description, status, due_at, source, external_id | unique (user_id, source, external_id); index (user_id, status) | deleting a project keeps its tasks (`tasks.project_id` → `SET NULL`) |
 | Task (`tasks`) | title, status, priority, due_at, scheduled_start_at/end_at, estimated_minutes, completed_at, source, external_id | unique (user_id, source, external_id); end > start; estimated_minutes > 0; indexes (user_id, status), (user_id, due_at), (user_id, scheduled_start_at) | optional project (`SET NULL`); optional parent task — subtasks `CASCADE` with their parent |
 | Schedule (`schedules`) | plan_date, status, summary, blocks (JSON list) | unique (user_id, plan_date): one plan per user per day | cascades with user |
-| CalendarEvent (`calendar_events`) | title, description, location, starts_at, ends_at, is_all_day, source, external_id | unique (user_id, source, external_id); ends_at ≥ starts_at; index (user_id, starts_at) | optional integration and task, both `SET NULL` |
-| Integration (`integrations`) | provider, status, account_label, external_account_id, scopes (JSON list), encrypted_credentials, token_expires_at, last_synced_at, last_error | unique (user_id, provider); index (user_id, status) | its calendar events survive deletion (`SET NULL`) |
+| CalendarEvent (`calendar_events`) | title, description, location, starts_at, ends_at, is_all_day, source, external_id; Phase 5: category (`university`/`work`/`personal`/`deadline`/`other`, default `other`), category_source (`calendar`/`keyword`/`default`), status (`confirmed`/`tentative`/`cancelled`), calendar_id, html_link, timezone, recurring_event_id, external_updated_at | unique (user_id, source, external_id); ends_at ≥ starts_at; index (user_id, starts_at) | optional integration and task, both `SET NULL` |
+| Integration (`integrations`) | provider, status, account_label, external_account_id, scopes (JSON list), encrypted_credentials (Fernet ciphertext), token_expires_at, last_synced_at, last_error; Phase 5: settings (JSON, non-secret, e.g. `calendar_categories`, `connected_at`) | unique (user_id, provider); index (user_id, status) | its calendar events survive deletion (`SET NULL`); its sync states `CASCADE`; its external records `SET NULL` |
 | AgentActivity (`agent_activities`) | agent, action, status, summary, input/output (JSON), error_message, requires_approval, started_at, completed_at; Phase 3: activity_type, tool_name, duration_ms, conversation_id | indexes (user_id, created_at DESC), (user_id, status), (conversation_id) | optional task and conversation (both `SET NULL`) |
 | Conversation (`conversations`) | title, status (`active`/`archived`), channel (`api`/`telegram`, Phase 4, default `api`), last_message_at, message_count (highest message sequence used) | index (user_id, last_message_at DESC) | cascades with user; owns its messages |
 | Message (`messages`) | sequence, role (`system`/`user`/`assistant`/`tool`), content, metadata (JSON, internal), token_usage (JSON), created_at | unique (conversation_id, sequence) | `CASCADE` with its conversation |
@@ -759,6 +1095,11 @@ they own.
 | TelegramAccount (`telegram_accounts`) | telegram_user_id (bigint), telegram_chat_id, username, first_name, is_active, linked_at, unlinked_at, last_interaction_at, conversation_id | `user_id` unique (one account per user); `telegram_user_id` unique (one user per account) | cascades with user; conversation `SET NULL` |
 | TelegramLinkCode (`telegram_link_codes`) | code_hash (SHA-256 hex), expires_at, used_at, revoked_at, used_by_telegram_user_id, created_at | `code_hash` unique; index (user_id, created_at) | cascades with user |
 | TelegramUpdate (`telegram_updates`) | telegram_update_id, update_type, telegram_user_id, processing_status (`processing`/`processed`/`ignored`/`failed`), outcome, attempts, processed_at, error_summary | `telegram_update_id` unique (idempotency); index (telegram_user_id, created_at) (rate limits) | not user-owned (ledger of received updates) |
+| OAuthState (`oauth_states`) | provider, state_hash (SHA-256 hex), encrypted_code_verifier, requested_scopes (JSON), expires_at, used_at, created_at | `state_hash` unique; index (user_id, created_at) | cascades with user |
+| IntegrationSyncState (`integration_sync_states`) | resource (`calendar:<id>`, `classroom`, `gmail`), cursor, lease_expires_at, last_attempt_at, last_success_at, last_error, consecutive_failures, items_synced, retry_after | unique (integration_id, resource); index (user_id) | `CASCADE` with user and integration |
+| ExternalRecord (`external_records`) | source, record_type (`course`/`coursework`/`announcement`/`email`), external_id, parent_external_id, title, summary (truncated; never an email body), url, author, occurs_at, due_at, due_has_time, state, data (JSON), external_updated_at, content_hash, first_seen_at, last_seen_at, removed_at | unique (user_id, source, record_type, external_id); indexes (user_id, record_type, due_at), (user_id, record_type, occurs_at), (integration_id) | cascades with user; integration `SET NULL` |
+| ExtractedDeadline (`extracted_deadlines`) | source, source_external_id, extractor, title, description, due_at, due_has_time, confidence, verification (`verified`/`inferred`), status (`open`/`dismissed`/`confirmed`), extracted_at, url | unique (user_id, source, source_external_id, extractor); CHECK 0 ≤ confidence ≤ 1; index (user_id, due_at) | cascades with user and with its external record or calendar event |
+| WeatherCache (`weather_cache`) | cache_key, payload (JSON), fetched_at, expires_at | `cache_key` unique | not user-owned (shared Open-Meteo cache) |
 | Notification (`notifications`) | channel (`telegram`), notification_type, title, message, payload (JSON), status (`queued`/`sending`/`sent`/`failed`/`unknown`), dedupe_key, attempts, scheduled_at, next_attempt_at, sent_at, delivered_at, failed_at, error_summary, provider_message_id | unique (user_id, dedupe_key); indexes (user_id, created_at DESC), (status, next_attempt_at) | cascades with user |
 
 **Phase 3 notes.** Messages are ordered by `sequence` (1, 2, 3, … per conversation), not by
@@ -772,8 +1113,8 @@ never returned verbatim by the API. `ApprovalRequest` status is one of `pending`
 
 The (user_id, source, external_id) unique constraints make imports from external sources
 idempotent; manual records have a NULL `external_id`, and NULLs never collide in PostgreSQL.
-`Integration.encrypted_credentials` is meant to hold ciphertext only; the encryption service
-arrives with the OAuth phase, so nothing writes it yet.
+`Integration.encrypted_credentials` holds only Fernet ciphertext written by
+`app.integrations.crypto.CredentialCipher` (Phase 5).
 
 Enums: `TaskStatus`, `Priority`, `ProjectStatus`, `DataSource` (manual, agent, gmail,
 google_classroom, google_calendar, github, telegram, notion), `ScheduleStatus`,
@@ -781,12 +1122,22 @@ google_classroom, google_calendar, github, telegram, notion), `ScheduleStatus`,
 github, open_meteo, notion), `IntegrationStatus`, `AgentActivityStatus`, in Phase 3
 `ConversationStatus`, `MessageRole`, `ActivityType`, `ApprovalStatus`, and in Phase 4
 `ConversationChannel`, `TelegramUpdateStatus`, `NotificationChannel`, `NotificationType`,
-`NotificationStatus` — see `app/models/enums.py`.
+`NotificationStatus`, and in Phase 5 `EventCategory`, `ExternalRecordType`,
+`DeadlineVerification`, `DeadlineStatus` — see `app/models/enums.py`.
 
 **Phase 4 notes.** Telegram is the messaging platform: migration `915d319284b0` replaces the
 previously planned messaging value with `telegram` in the stored data and in the CHECK
 constraints of `integrations.provider` and `projects`/`tasks`/`calendar_events.source`. `notifications.delivered_at` stays NULL for
 Telegram (bots get no delivery receipts); `sent_at` means Telegram accepted the message.
+
+**Phase 5 notes.** Migration `771c97982c18` adds `IntegrationProvider.GOOGLE` (`google`): one
+connection holds the credentials and scopes for Calendar, Classroom and Gmail (the older
+per-service provider values remain valid but unused). `NotificationType` gains
+`assignment`, `email`, `deadline` and `calendar_change`. Both are CHECK-constraint changes.
+Synced Calendar events use `source = google_calendar` with `external_id =
+"<calendar id>/<event id>"` (or `sha256:<hex>` of it when longer than 255 characters).
+Datetimes from SQLite come back naive in tests; services normalize them with
+`app.utils.time.ensure_aware`.
 
 ### Changes from the Prisma draft
 
@@ -820,10 +1171,13 @@ Still planned (not in the schema yet):
 | `6fe2bb289b8d` | `20261222_6fe2bb289b8d_initial_schema.py` | the eight Phase 2 tables |
 | `2a37b101d4a5` | `20261222_2a37b101d4a5_conversations_approvals_and_activity_.py` | `conversations`, `messages`, `approval_requests`; `agent_activities.conversation_id` (FK `SET NULL`, indexed), `activity_type`, `tool_name`, `duration_ms` |
 | `915d319284b0` | `20261222_915d319284b0_telegram_channel_and_notifications.py` | `telegram_accounts`, `telegram_link_codes`, `telegram_updates`, `notifications`; `conversations.channel` (default `api`); `telegram` replaces the earlier planned messaging value in provider/source CHECKs and data |
+| `771c97982c18` | `20261222_771c97982c18_google_integrations_and_weather.py` | `oauth_states`, `integration_sync_states`, `external_records`, `extracted_deadlines`, `weather_cache`; `integrations.settings`; `calendar_events` category, category_source, status, calendar_id, html_link, timezone, recurring_event_id, external_updated_at; `google` provider and four notification types in the CHECKs |
 
 Apply with `uv run alembic upgrade head`. The `2a37b101d4a5` downgrade drops its three tables
 and four columns; the `915d319284b0` downgrade drops its four tables and
-`conversations.channel` and restores the earlier provider/source value.
+`conversations.channel` and restores the earlier provider/source value; the `771c97982c18`
+downgrade deletes `google` integration rows, turns notifications of the new types into
+`system`, restores the earlier CHECKs and drops its five tables and new columns.
 
 ### Verification status
 

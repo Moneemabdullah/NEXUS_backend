@@ -18,15 +18,16 @@ automation will use HTTP-triggered jobs and Vercel Schedules.
 | 2 | Neon connection, SQLAlchemy models, Alembic migrations | **Done** |
 | 3 | Auth, Groq provider, tool registry, permission policy, approvals, activity log, conversations and agent orchestrator | **Implemented and verified** |
 | 4 | Telegram integration & messaging agent (webhook, account linking, commands, approval buttons, notifications) | **Implemented and verified** |
-| 5 | Google integrations (Gmail, Classroom, Calendar) + OAuth endpoints | Planned |
+| 5 | Google integrations (Calendar, Classroom, Gmail; read-only OAuth), Open-Meteo weather, daily context and deadline intelligence | **Implemented** (mocked tests; OAuth, Calendar/Gmail sync and weather verified live locally on 2026-12-22; Classroom coursework not yet exercised live) |
 | 6 | Personal context, tasks, memory | Planned |
-| 7 | GitHub, Open-Meteo weather, optional Notion | Planned |
+| 7 | GitHub, optional Notion (Open-Meteo weather moved to Phase 5) | Planned |
 | 8 | Scheduled automation and deployment hardening | Planned |
 
 Implemented today: `GET /health`, a consistent JSON error envelope, `X-Request-ID`
 propagation, structured JSON logs, env-driven CORS, and OpenAPI docs (disabled in
-production), the Phase 3 AI endpoints and the Phase 4 Telegram and notification endpoints
-below — see [docs/api.md](docs/api.md) for the full contract.
+production), the Phase 3 AI endpoints, the Phase 4 Telegram and notification endpoints and
+the Phase 5 Google, weather and context endpoints below — see [docs/api.md](docs/api.md) for
+the full contract.
 
 Phase 2 added the database layer only: a lazily created async engine for Neon, a per-request
 session dependency, eight SQLAlchemy models (User, UserProfile, Project, Task, Schedule,
@@ -94,6 +95,53 @@ Phase 4 (Telegram integration & messaging agent) adds:
 - **Schema**: `telegram_accounts`, `telegram_link_codes`, `telegram_updates`,
   `notifications` and `conversations.channel` (migration `915d319284b0`).
 
+Phase 5 (Google Workspace integrations + weather) adds:
+
+- **Google OAuth** (`app/integrations/google/`): one read-only connection (Calendar,
+  Classroom, Gmail) with PKCE, single-use hashed state, tokens encrypted at rest (Fernet,
+  `GOOGLE_TOKEN_ENCRYPTION_KEY`), automatic refresh, disconnect and revoke.
+- **Synchronization** (`app/integrations/sync.py`): explicit (`POST
+  /integrations/google/sync`) or on demand when data is stale, within time budgets, with
+  database leases and cursors (incremental Calendar `syncToken` and Gmail `historyId`;
+  Classroom full fetch with change hashing). No background worker. Optional Telegram
+  notifications for new coursework, important emails, calendar changes and near deadlines.
+- **Calendar** events with categories (university/work/personal/deadline/other) and conflict
+  detection; **Classroom** courses, assignments (due dates, own submission state) and
+  announcements; **Gmail** importance flags, live search and on-demand message reading. Email
+  bodies are never stored.
+- **Weather** (`app/integrations/weather/`): Open-Meteo current conditions and forecast, no
+  API key, cached in the database with a stale fallback.
+- **Context** (`app/integrations/context/`): a daily overview across all sources, and
+  deadlines that are *verified* (explicit Classroom due dates) or *inferred* (calendar
+  events, email date patterns) with a confidence score.
+- **Agent tools**: eleven read-only tools (`get_calendar_events`, `get_upcoming_deadlines`,
+  `search_gmail`, `get_email`, `get_weather`, `get_daily_context`, …). External text is
+  treated as untrusted data and is not kept in the stored conversation. Telegram `/today`
+  shows today's events and weather.
+- **Endpoints** (under `/api/v1`, bearer auth except the OAuth callback):
+
+  | Method | Path | Purpose |
+  | --- | --- | --- |
+  | POST | `/integrations/google/authorize` | Start connecting Google (returns the consent URL) |
+  | GET | `/integrations/google/callback` | Google's redirect target (no bearer; state-checked) |
+  | GET | `/integrations/google/status` | Configuration, connection and granted services |
+  | POST | `/integrations/google/disconnect` | Delete stored credentials (optionally synced data) |
+  | POST | `/integrations/google/revoke` | Revoke at Google, then disconnect |
+  | POST | `/integrations/google/sync` | Sync now |
+  | GET | `/integrations/google/sync/status` | Per-resource sync state |
+  | GET | `/calendar/calendars` | Calendar list (live) |
+  | PUT | `/calendar/calendars/{id}/category` | Category for a whole calendar |
+  | GET | `/calendar/events`, `/calendar/events/upcoming`, `/calendar/events/{id}`, `/calendar/conflicts` | Stored events and overlaps |
+  | GET | `/classroom/courses`, `/classroom/assignments`, `/classroom/announcements` | Stored Classroom data |
+  | GET | `/gmail/search`, `/gmail/important`, `/gmail/messages/{id}` | Live search, flagged mail, one message (live) |
+  | GET | `/weather/current`, `/weather/forecast` | Open-Meteo weather |
+  | GET | `/context/daily`, `/context/deadlines`, `/context/sync-status` | Daily overview, deadlines, freshness |
+  | PATCH | `/context/deadlines/{id}` | Confirm, dismiss or reopen a deadline |
+
+- **Schema**: `oauth_states`, `integration_sync_states`, `external_records`,
+  `extracted_deadlines`, `weather_cache`, `integrations.settings` and new `calendar_events`
+  columns (migration `771c97982c18`).
+
 ## Local setup
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -111,8 +159,9 @@ Then open:
 
 The app imports and starts without any database configuration; `/health` does not touch the
 database, and it starts without Groq or auth configuration (those fail per request with a
-clear error instead). The "Phase 1" to "Phase 4" blocks of `.env.example` are read today;
-the "Planned" block documents variables later phases will need.
+clear error instead). The "Phase 1" to "Phase 5" blocks of `.env.example` are read today
+(Phase 5: `GOOGLE_*`, `GMAIL_*`, `CALENDAR_*`, `WEATHER_*`; see "Google setup" and
+"Weather setup"); the "Planned" block documents variables later phases will need.
 
 ## Database setup (Neon)
 
@@ -253,6 +302,38 @@ The full guide (BotFather settings, local development with a tunnel, Vercel, com
 approvals, notifications, security model, troubleshooting) is
 [docs/integrations/telegram.md](docs/integrations/telegram.md).
 
+## Google setup
+
+NEXUS reads Google Calendar, Classroom and Gmail with read-only scopes. In short:
+
+1. In Google Cloud Console: enable the Google Calendar, Google Classroom and Gmail APIs. Set
+   up the OAuth consent screen (External, Testing, your account as a test user, the seven
+   scopes). Create an OAuth client ID of type **Web application** with the redirect URI
+   `https://your-nexus-domain/api/v1/integrations/google/callback`.
+2. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` (exactly that URI)
+   and `GOOGLE_TOKEN_ENCRYPTION_KEY`, generated with
+   `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+   Optionally set `GOOGLE_OAUTH_RETURN_URL` (your admin panel page, `https`) and
+   `GOOGLE_ALLOWED_ACCOUNT_EMAILS` (the Google account(s) allowed to connect; defaults to
+   `OWNER_EMAIL`, and production refuses the flow when neither is set). Use Sensitive
+   variables on Vercel, with a different key per environment.
+3. Apply migration `771c97982c18` (`uv run alembic upgrade head`).
+4. From the admin panel **server**: `POST /api/v1/integrations/google/authorize`, then open
+   the returned `authorization_url` in your browser and consent. Google redirects to the
+   callback, and then to `GOOGLE_OAUTH_RETURN_URL?google=connected`.
+5. `POST /api/v1/integrations/google/sync`, then check `GET /api/v1/context/daily`.
+
+In Testing mode Google expires the refresh token after 7 days, so you reconnect weekly
+(`409 reauthorization_required`). The full guide (scopes and why, restricted/sensitive
+scopes, university Workspace accounts, key rotation, sync model, security, curl tests,
+troubleshooting) is [docs/integrations/google.md](docs/integrations/google.md).
+
+## Weather setup
+
+Open-Meteo needs no key. Set `WEATHER_DEFAULT_LOCATION` to a place name (`Dhaka`) or
+`latitude,longitude`, and optionally `WEATHER_TIMEZONE` (default `DEFAULT_TIMEZONE`) and
+`WEATHER_CACHE_MINUTES` (30). See [docs/integrations/weather.md](docs/integrations/weather.md).
+
 ## Authentication
 
 NEXUS has a **single owner** and is called **server-to-server** by the portfolio admin
@@ -328,16 +409,19 @@ app/
   telegram/        Telegram channel: Bot API client, webhook ledger, update handler, commands,
                    account linking, approval buttons, HTML rendering
   notifications/   notification service (create, deliver, retry) and channel adapters
+  integrations/    Phase 5: Google OAuth, credentials, HTTP client, Calendar/Classroom/Gmail
+                   services, sync coordinator, Open-Meteo weather, daily context, deadlines
   conversations/   conversation repository and chat-turn service
   utils/           redaction of secrets in logs and audit records
   api/             health route; v1/ routers (conversations, agent, approvals,
-                   telegram_integration, telegram_webhook, notifications)
+                   telegram_integration, telegram_webhook, notifications, google_integration,
+                   google_sync, calendar, classroom, gmail, weather, context)
   schemas/         Pydantic response/request models (incl. shared pagination)
   database/        declarative Base, URL handling, lazy async engine, session dependency, health check
   models/          SQLAlchemy models and enums (importing the package registers all tables)
 migrations/        Alembic environment (env.py) and versions/ (initial schema; 2a37b101d4a5
                    conversations, approvals and activity fields; 915d319284b0 Telegram
-                   channel and notifications)
+                   channel and notifications; 771c97982c18 Google integrations and weather)
 scripts/
   verify_neon.py   connection + CRUD smoke test against DATABASE_URL
 alembic.ini        Alembic config (no URL inside; DIRECT_URL comes from the environment)
@@ -347,6 +431,8 @@ docs/
   architecture.md  module layout, request lifecycle, serverless constraints
   integrations/
     telegram.md    Telegram bot setup, linking, operations and troubleshooting
+    google.md      Google Cloud setup, OAuth, sync, security, testing, troubleshooting
+    weather.md     Open-Meteo configuration, caching and endpoints
   reference/       data-model draft (Prisma, from the removed Next.js prototype)
 pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
 ```
@@ -367,6 +453,11 @@ pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
    - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_WEBHOOK_URL` (see "Telegram
      setup"); the function's maximum duration must exceed `AGENT_TURN_TIMEOUT_SECONDS`,
      because Telegram messages run an agent turn inside the webhook request
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`,
+     `GOOGLE_TOKEN_ENCRYPTION_KEY` (Sensitive; per environment) and optionally
+     `GOOGLE_OAUTH_RETURN_URL` and `GOOGLE_ALLOWED_ACCOUNT_EMAILS` (else `OWNER_EMAIL`);
+     `WEATHER_DEFAULT_LOCATION` (see "Google setup" and "Weather
+     setup")
 3. Apply migrations from your machine or CI (`uv run alembic upgrade head` with `DIRECT_URL`
    set) before deploying code that needs a new schema. Vercel never runs migrations.
 4. Deploy, then check `https://<deployment>/health`.
@@ -403,7 +494,8 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
 - **OpenAPI does not declare error responses** yet; see docs/api.md for the error codes.
 - **`get_user_profile` sends the user's email to Groq** (as part of the tool result).
 - **Five tools only.** The agent can read the date/time and profile and create, list or
-  update the status of tasks. No integrations (Phases 5–7).
+  update the status of tasks. No integrations (Phase 5 later added eleven read-only
+  integration tools).
 - **No rename/archive/delete endpoints** for conversations yet (the `archived` status exists
   in the schema and list filter only).
 - **Token budgeting is estimated** (~4 characters per token), not measured with a tokenizer.
@@ -432,12 +524,33 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
 - **Replies are not retried.** If sending a chat reply to Telegram fails, it is logged, not
   resent (resending the update would repeat the agent turn).
 
+## Known limitations (Phase 5)
+
+- **Partly verified live.** Verified live (locally, on 2026-12-22, against a real Google account): OAuth connect with account check, a full and an incremental sync of Calendar (7 calendars) and Gmail (100 messages, metadata only), Gmail search, Classroom course listing, the daily context, revoke with purge, and Open-Meteo weather. Not yet exercised live: Classroom coursework/announcements (the test account had no active student courses), deadline extraction from real data, Telegram sync notifications, and the deployed Vercel instance.
+- **Weekly reconnect in Testing mode.** Google expires Testing-mode refresh tokens after 7
+  days. Publishing would require Google's verification, which includes a security
+  assessment for the restricted `gmail.readonly` scope.
+- **No background sync.** Data is only as fresh as the last explicit sync, tool call or
+  `?refresh=true` read. A periodic sync arrives with the scheduler (Phase 8).
+- **Read-only.** NEXUS cannot send or reply to email, or create or change calendar events or
+  Classroom work.
+- **Classroom is a full fetch** per sync (no incremental API), bounded by the sync budget.
+  Large course loads may need several syncs (`partial` results).
+- **Inferred deadlines are heuristics** (calendar keywords, email date patterns; day/month
+  numeric dates). They are shown as unconfirmed with a confidence score and may miss or
+  misread deadlines.
+- **Single Google account** per NEXUS user.
+
 ## Documentation
 
 - [docs/api.md](docs/api.md) — API contract: authentication, error envelope, conversation,
-  agent, approval, Telegram and notification endpoints, planned endpoints
+  agent, approval, Telegram, notification, Google, calendar, classroom, Gmail, weather and
+  context endpoints, planned endpoints
 - [docs/architecture.md](docs/architecture.md) — architecture and serverless design
 - [docs/integrations/telegram.md](docs/integrations/telegram.md) — Telegram bot setup and
   operations
+- [docs/integrations/google.md](docs/integrations/google.md) — Google Cloud / OAuth setup,
+  synchronization, security, testing and troubleshooting
+- [docs/integrations/weather.md](docs/integrations/weather.md) — Open-Meteo weather
 - [docs/reference/data-model-v0.prisma](docs/reference/data-model-v0.prisma) — original data-model draft
   (reference only; the SQLAlchemy models in `app/models` are the source of truth)
