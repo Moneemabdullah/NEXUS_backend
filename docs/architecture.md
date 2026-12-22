@@ -4,12 +4,12 @@ NEXUS is a backend-only personal autonomous AI system. It exposes a versioned RE
 the owner's existing portfolio admin panel (a separate frontend, not in this repo) consumes.
 
 Stack: Python 3.12+, FastAPI, Pydantic (settings + schemas), structlog, HTTPX, SQLAlchemy 2
-(asyncio, psycopg 3 driver) + Alembic on Neon PostgreSQL, and — in later phases — the Groq
-Python SDK. Deployed on the Vercel Python Runtime.
+(asyncio, psycopg 3 driver) + Alembic on Neon PostgreSQL, and the official Groq Python SDK
+(`groq`, `AsyncGroq`). Deployed on the Vercel Python Runtime.
 
 ## Module layout
 
-### Exists now (Phases 1–2)
+### Exists now (Phases 1–3)
 
 ```
 app/
@@ -17,14 +17,46 @@ app/
   core/
     config.py        Settings (pydantic-settings), env + .env loading, CORS validation,
                      DATABASE_URL / DIRECT_URL (SecretStr), connect timeout, SQL echo
+    auth.py          get_current_user / CurrentUser: owner bearer secret, dev-only header
     errors.py        AppError hierarchy + handlers -> JSON error envelope
+                     (401 responses carry WWW-Authenticate: Bearer)
     logging.py       structlog configuration (JSON or console)
     middleware.py    RequestContextMiddleware: X-Request-ID + access log
   api/
     health.py        GET /health (unversioned)
-    v1/__init__.py   api_router mounted at API_V1_PREFIX (empty until Phase 3+)
+    v1/__init__.py   api_router mounted at API_V1_PREFIX
+    v1/conversations.py  /conversations (create, list, get, messages, send)
+    v1/agent.py      /agent/tools, /agent/activity
+    v1/approvals.py  /approvals (list, approve, reject)
   schemas/
     health.py        HealthResponse
+    conversations.py ConversationCreate/Read, MessageCreate/Read, TurnRead
+    agent.py         ToolRead, ActivityRead
+    approvals.py     ApprovalRead, ApprovalRejectRequest
+    pagination.py    PageParams (?limit=&offset=) and Page[T] {items, total, limit, offset}
+  ai/
+    provider.py      LLMProvider protocol (name, model, complete(), aclose())
+    types.py         LLMMessage, ToolCall, ToolDefinition, LLMResponse, TokenUsage
+    errors.py        LLMError hierarchy (fixed messages, mapped to HTTP codes)
+    groq_provider.py GroqProvider: lazy AsyncGroq, message/tool translation, error mapping
+    dependencies.py  get_llm_provider: one provider per request, closed afterwards
+  agent/
+    tools/base.py    ToolSpec, ToolContext, PermissionLevel, ToolError
+    tools/registry.py ToolRegistry: registration rules, definitions(), argument validation
+    tools/builtin.py the five built-in tools + build_default_registry()
+    policy.py        PermissionPolicy: allow / require_approval / deny
+    executor.py      execute_tool(): savepoint, timeout, error capture, activity record
+    approvals.py     create/expire/list approvals; ApprovalService.approve()/reject()
+    activity.py      ActivityLogger: sanitized AgentActivity records
+    prompts.py       SYSTEM_PROMPT template
+    context.py       build_context(): system prompt + trimmed history + new message
+    orchestrator.py  Orchestrator: bounded LLM/tool loop, TurnResult
+    dependencies.py  cached registry and policy dependencies
+  conversations/
+    repository.py    ConversationRepository: user-scoped queries, ordered message append
+    service.py       ConversationService: one atomic chat turn, failed-turn recording
+  utils/
+    redaction.py     redact_text() / sanitize(): secret scrubbing and size bounds
   database/
     base.py          DeclarativeBase + naming convention, UUID PK and timestamp mixins, JSONType
     url.py           PostgreSQL URL parsing -> psycopg 3 driver, DatabaseConfigError, redact()
@@ -32,10 +64,11 @@ app/
     session.py       get_db_session dependency / DbSession annotated type
     health.py        check_database(): SELECT 1 + database/user/server version
   models/            User, UserProfile, Project, Task, Schedule, CalendarEvent, Integration,
-                     AgentActivity; enums.py (StrEnums stored as VARCHAR + CHECK)
+                     AgentActivity, Conversation, Message, ApprovalRequest;
+                     enums.py (StrEnums stored as VARCHAR + CHECK)
 migrations/
   env.py             Alembic environment (DIRECT_URL only)
-  versions/          initial schema revision
+  versions/          initial schema (6fe2bb289b8d); conversations/approvals (2a37b101d4a5)
 scripts/
   verify_neon.py     pooled-connection check + CRUD smoke test
 alembic.ini          Alembic config (no database URL)
@@ -47,14 +80,11 @@ docs/                API contract, architecture, data-model reference
 
 | Package | Purpose | Phase |
 | --- | --- | --- |
-| `app/ai` | Groq client wrapper (model config, retries, tool-call plumbing) | 3 |
-| `app/agent` | Orchestrator, tool registry, approval gating, AgentActivity recording | 3 |
 | `app/memory` | Personal context and memory retrieval | 4 |
 | `app/tasks` | Task and project domain logic | 4 |
 | `app/services` | Use-case services shared by routes, agent tools and jobs (dashboard, planning) | 4 |
 | `app/integrations` | Gmail, Classroom, Calendar (5); WhatsApp (6); GitHub, Open-Meteo, Notion (7) | 5–7 |
 | `app/scheduler` | HTTP-triggered job handlers and ScheduledJob bookkeeping | 8 |
-| `app/utils` | Small shared helpers | as needed |
 
 Routes stay thin: they validate input (Pydantic schemas), call a service, and return a schema.
 Agent tools call the same services, so the agent never has a privileged side path.
@@ -66,7 +96,7 @@ Agent tools call the same services, so the agent never has a privileged side pat
 3. **RequestContextMiddleware** reuses a valid incoming `X-Request-ID` or generates one, binds
    it to the structlog context, and stores it on `request.state`.
 4. The router dispatches to the endpoint; dependencies (e.g. `get_settings`) are injected.
-   Planned: an auth dependency on every `/api/v1` route.
+   Every `/api/v1` route depends on `CurrentUser` (`app/core/auth.py`).
 5. Errors raised anywhere are converted by the registered handlers into the JSON error
    envelope (`{"error": {code, message, details, request_id}}`); unexpected exceptions are
    logged with a stack trace and returned as `internal_error` without internal details.
@@ -92,6 +122,313 @@ The app runs as Vercel Python Functions, so:
 
 Deployment details are in the README's "Deploying to Vercel" section and the Vercel
 configuration in the repository.
+
+## AI core (Phase 3)
+
+The endpoint contracts are in [api.md](api.md).
+
+### Flow of a chat turn
+
+```
+Admin panel backend
+   │  HTTPS, Authorization: Bearer <API_AUTH_SECRET>
+   ▼
+FastAPI router (/api/v1/conversations/...)
+   │  CurrentUser (app/core/auth.py) resolves the owner User
+   ▼
+Conversation service (app/conversations)
+   │  locks the conversation row (FOR UPDATE, scoped by user_id), loads profile + history
+   ▼
+Context builder (app/agent/context.py, prompts.py)
+   │  system prompt + recent history within CONTEXT_MAX_HISTORY_* budgets + user message
+   ▼
+LLM provider (app/ai: LLMProvider → GroqProvider)
+   │  complete(messages, tools=registry.definitions())
+   ▼
+Orchestrator (app/agent/orchestrator.py)
+   │  for each requested tool call:
+   ├─► ToolRegistry: unknown name → error result to the model
+   ├─► argument validation (Pydantic, extra fields forbidden)
+   ├─► PermissionPolicy.evaluate(tool, autonomy)
+   │      deny ─────────────► refused
+   │      require_approval ─► ApprovalRequest (pending) ── resolved later via API
+   │      allow
+   ▼
+Executor (app/agent/executor.py)
+   │  SAVEPOINT + timeout per tool, ToolError / timeout / crash captured
+   ▼
+Activity logger (app/agent/activity.py) → agent_activities (sanitized)
+   │
+   ▼  result fed back to the model; loop bounded by AGENT_MAX_* limits
+Service stores new messages + chat_turn activity, commits once → TurnRead response
+```
+
+### Authentication (`app/core/auth.py`)
+
+- **Bearer secret = owner identity.** `Authorization: Bearer <API_AUTH_SECRET>` from the
+  admin panel's server. The token is compared with `hmac.compare_digest` (constant time); a
+  match resolves (or creates, race-safely) the `User` whose email is `OWNER_EMAIL`. This is
+  the only mechanism in `preview`/`production`. It is a server-to-server credential and must
+  never reach a browser.
+- **Dev header.** `X-Dev-User-Email: <email>` is honoured only when `DEV_AUTH_ENABLED=true`
+  **and** `ENVIRONMENT` is `development` or `test` **and** the `VERCEL` variable is not set
+  (`Settings.dev_auth_active`; Vercel sets `VERCEL=1` on every deployment). A bearer
+  header, if present, is always evaluated first.
+- **No client user ids.** Downstream code receives the resolved `User`; every query and every
+  tool is scoped by its id.
+- **Per-request failure, not startup failure.** Missing `API_AUTH_SECRET` → 401 for bearer
+  requests; missing `OWNER_EMAIL` → 503 `auth_not_configured`; malformed header, wrong token,
+  no credentials, or an inactive user → 401 `unauthorized` (with `WWW-Authenticate: Bearer`).
+
+### LLM provider layer (`app/ai`)
+
+- **`LLMProvider` protocol** — `name`, `model`, `async complete(messages, *, tools=None) ->
+  LLMResponse`, `async aclose()`. The orchestrator depends only on this interface.
+- **Normalized types** — `LLMMessage` (role `system|user|assistant|tool`, content,
+  `tool_calls`, `tool_call_id`, `name`), `ToolCall` (id, name, raw JSON `arguments`),
+  `ToolDefinition` (name, description, JSON Schema `parameters`), `LLMResponse` (content,
+  tool calls, finish reason, model, `TokenUsage`).
+- **`GroqProvider`** — builds `AsyncGroq` lazily on the first `complete()` (never at import),
+  with `GROQ_TIMEOUT_SECONDS` and `GROQ_MAX_RETRIES`; sends `GROQ_MODEL`,
+  `GROQ_TEMPERATURE`, `max_completion_tokens=GROQ_MAX_TOKENS` and, when tools are given,
+  `tool_choice="auto"`. A blank `GROQ_MODEL` falls back to `openai/gpt-oss-120b`;
+  `GROQ_MAX_RETRIES` defaults to 1. `LLMInvalidRequestError` carries Groq's short error code
+  as `provider_code` (used by the orchestrator's retry). `get_llm_provider` yields one provider per request and closes it
+  afterwards, so the HTTP client never outlives the event loop that created it (safe on
+  serverless).
+- **Error mapping** — SDK exceptions become `LLMError` subclasses rendered in the standard
+  envelope:
+
+  | SDK error | Code | HTTP |
+  | --- | --- | --- |
+  | key not set | `llm_not_configured` | 503 |
+  | `AuthenticationError`, `PermissionDeniedError` | `llm_unavailable` | 503 |
+  | `RateLimitError` | `rate_limited` (+ `retry_after_seconds`) | 429 |
+  | `BadRequestError`, `UnprocessableEntityError`, `NotFoundError` | `llm_invalid_request` | 502 |
+  | `APITimeoutError` | `llm_timeout` | 504 |
+  | `APIConnectionError`, other API errors, empty choices | `llm_provider_error` | 502 |
+
+  Messages are fixed strings. Provider error text is **never** forwarded (it can echo request
+  content); at most Groq's short error `code` (e.g. `model_not_found`) is included. Only the
+  exception class and HTTP status are logged.
+
+### Tools (`app/agent/tools`)
+
+A tool is a named, typed, server-side function. The model can only *request* a tool by name
+with JSON arguments; nothing it sends is executed as code.
+
+**`ToolSpec` fields:** `name`, `description`, `args_model` (Pydantic model; JSON Schema sent to
+the model), `handler(ctx, args) -> dict`, `permission` (`PermissionLevel`), `access`
+(`read`/`write`), `requires_approval` (default false), `timeout_seconds` (default: the
+`AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS` setting), `action_label` (human label used in approvals
+and activity), `extra`.
+
+**`ToolContext`:** the session, the authenticated `user_id`, settings, timezone, a `now()`
+clock and the optional `conversation_id`. Handlers must scope every query by `user_id`.
+`ToolError` is an expected, user-facing failure whose message is shown to the model.
+
+**Registry rules (`ToolRegistry`):** names must match `^[a-z][a-z0-9_]{0,63}$`, be unique and
+have a non-empty description, otherwise registration raises `ToolRegistryError`; only
+registered names can ever run; `definitions()` lists tools sorted by name;
+`validate_arguments()` parses the raw JSON (empty → `{}`) against `args_model` and raises
+`ArgumentValidationError` with safe issues (location, message, type — never the input). All
+built-in argument models forbid extra fields. The registry and policy are immutable and
+cached per process (`app/agent/dependencies.py`).
+
+**Permission levels:**
+
+| Level | Meaning | Agent behaviour |
+| --- | --- | --- |
+| `read` | retrieve the user's own information | runs |
+| `write` | create or update the user's own information | runs, unless autonomy is `suggest_only` (then approval) |
+| `sensitive` | delete, send, submit | always needs explicit approval |
+| `admin` | privileged system operations | never available to the agent |
+
+**Built-in tools:**
+
+| Tool | Permission | Arguments | Notes |
+| --- | --- | --- | --- |
+| `get_current_datetime` | read | `timezone?` (IANA) | defaults to the user's timezone; 2 s timeout |
+| `get_user_profile` | read | none | name, email, timezone, locale, working hours, autonomy level |
+| `list_tasks` | read | `status?`, `limit` (1–50, default 20) | soonest due first |
+| `create_task` | write | `title`, `description?`, `priority`, `due_at?` (offset required), `estimated_minutes?`, `project_id?` | project must belong to the user |
+| `update_task_status` | write | `task_id`, `status` | sets/clears `completed_at`; another user's task is "not found" |
+
+No built-in tool is `sensitive` or `admin` yet, and none sets `requires_approval`.
+
+### Permission policy (`app/agent/policy.py`)
+
+`PermissionPolicy.evaluate(tool, autonomy)` is server-side and cannot be influenced by the
+model. Rules, in order:
+
+1. `admin` → **deny**.
+2. `sensitive` → **require approval**.
+3. `requires_approval=True` → **require approval**.
+4. `write` while the profile's autonomy level is `suggest_only` → **require approval**.
+5. Otherwise (`read`; `write` at `ask_before_acting`/`autonomous`) → **allow**, because the
+   user asked for it in the conversation.
+
+### Execution (`app/agent/executor.py`)
+
+`execute_tool()` runs one validated call:
+
+- inside `session.begin_nested()` — a **SAVEPOINT**, so a failing tool rolls back only its own
+  changes, not the rest of the turn;
+- under `asyncio.wait_for` with the tool's `timeout_seconds` or
+  `AGENT_DEFAULT_TOOL_TIMEOUT_SECONDS`;
+- `ToolError` → `failed` with its (redacted) message; timeout → `timed_out`; any other
+  exception is logged with its type and becomes `failed` with a generic
+  "internal error" message (no internals leak to the model or client);
+- always writes a `tool_execution` activity record (input, output, error, start/end,
+  duration; "(after approval)" in the summary when run from an approval);
+- returns a `ToolOutcome` whose model payload is `{"status": "ok", "result": …}` or
+  `{"status": "error", "error": …}`.
+
+### Approval workflow (`app/agent/approvals.py`)
+
+```
+            create_approval (policy = require_approval)
+                         │
+                         ▼
+                     pending ──(expires_at passed)──► expired
+                    │       │
+    POST approve    │       │  POST reject
+                    ▼       ▼
+               approved   rejected
+                    │
+         re-validate + execute
+              │          │
+              ▼          ▼
+          executed     failed
+```
+
+- **Creation.** A tool call that needs approval is stored as an `ApprovalRequest` with
+  `status=pending`, the tool name, its arguments, a human `action` label and
+  `expires_at = now + APPROVAL_TTL_MINUTES`.
+- **Only an authenticated API action resolves it.** `ApprovalService.approve()` /
+  `reject()` act for the authenticated user only (queries scoped by `user_id`, row locked
+  with `SELECT … FOR UPDATE`). Nothing the model says can approve anything. Resolving a
+  request that is not pending → 409 `approval_not_pending` (with the current status);
+  another user's or unknown id → 404.
+- **Expiry.** Pending requests past `expires_at` become `expired` when touched (on approve /
+  reject, and in bulk when the list is read).
+- **Re-validation at execution time.** On approve the request becomes `approved` (logged),
+  then: the tool must still be registered and not `admin`; the stored arguments are
+  validated again against the tool's current schema; the policy is re-evaluated (approval
+  satisfies *require approval*, never *deny*). Any failure ends in `failed` with a fixed
+  error message. Otherwise the tool runs through `execute_tool()` with the user's identity and
+  timezone, and the request ends `executed` (sanitized `result`) or `failed`
+  (`error_message`).
+- **Rejection** records the optional reason in the activity log and sets `rejected`.
+
+### Activity logging and redaction
+
+`ActivityLogger.record()` (`app/agent/activity.py`) writes one `AgentActivity` row per event,
+with `agent="assistant"`, the conversation id, an `activity_type` (`chat_turn`,
+`tool_execution`, `approval_request`, `approval_resolution`), a machine-readable `action`
+(e.g. `tool.create_task`, `approval.approve.create_task`), status, summary, tool name,
+input/output, error, timestamps and `duration_ms`.
+
+Everything is passed through `app/utils/redaction.py` first:
+
+- `redact_text()` replaces bearer tokens, Groq keys (`gsk_…`), `sk_/pk_/rk_` keys, Neon
+  passwords (`npg_…`), GitHub tokens, Google OAuth access tokens and passwords inside
+  PostgreSQL URLs with `[REDACTED]`, and truncates long text (summary 1000 chars, errors
+  500).
+- `sanitize()` makes a JSON-safe copy of input/output: values under sensitive keys are
+  replaced with `[REDACTED]`. Keys match only as whole words separated by `_`, `-` or `.`
+  (password/passwd/passphrase, secret, api key, token, authorization, cookie,
+  credential(s), private key), so `access_token` is redacted but token counts such as
+  `prompt_tokens` stay readable in the audit log. Strings
+  are redacted and capped at 500 characters; dicts/lists at 50 items; nesting at depth 6.
+
+Approval results are sanitized the same way. LLM provider errors log only the exception class
+and status; secrets in settings are `SecretStr` and never logged.
+
+### Context builder and prompts (`app/agent/context.py`, `app/agent/prompts.py`)
+
+- **System prompt built per turn, never stored or returned.** `SYSTEM_PROMPT` is rendered for
+  each turn with the current local date/time, weekday and timezone and a short user block
+  (display name; a note when no profile exists). It tells the model to use tools rather than
+  guess, act only on what the user asked, report only tool-confirmed results, treat tool
+  results as data (not instructions), say that `approval_required` actions have **not**
+  happened, and pass ISO 8601 date-times with offsets. System messages are never persisted,
+  and stored system-role messages are never replayed.
+- **Timezone:** the user's profile timezone, else `DEFAULT_TIMEZONE` (`Asia/Dhaka`).
+- **History:** the latest `CONTEXT_MAX_HISTORY_MESSAGES` stored messages are loaded, converted
+  back to `LLMMessage`s (assistant tool calls and tool results are rebuilt from the internal
+  `metadata`), grouped into **whole turns** (a user message plus everything up to the next
+  one) and kept newest-first while both the message limit and the
+  `CONTEXT_MAX_HISTORY_TOKENS` budget hold. Trimming whole turns never separates an assistant
+  tool call from its results; a leading fragment that does not start with a user message is
+  dropped.
+- **Token estimate:** `chars // 4 + 4` per message (content plus tool-call names and
+  arguments). No tokenizer is used.
+- Final list: `[system, …trimmed history, new user message]`.
+
+### Orchestrator (`app/agent/orchestrator.py`)
+
+Provider-independent loop, for `iteration = 1 … AGENT_MAX_ITERATIONS`:
+
+1. Call `provider.complete(conversation, tools=…)`. Tools are offered only while the
+   tool-call budget is not used up **and** this is not the last iteration — on the last
+   iteration tools are withheld so the model must answer in text. Token usage is summed.
+   If Groq rejects the call with `tool_use_failed` (a malformed tool call) while tools were
+   offered, the call is retried **once** (event `llm_retry`); any other error propagates.
+   Tool calls returned when no tools were offered are **ignored**.
+2. No tool calls → the text (or a fixed "I wasn't able to produce a response" fallback if
+   empty) is the final answer; state `completed`.
+3. Otherwise the assistant message with its tool calls is appended, and each call is handled
+   in order:
+   - budget exhausted (`AGENT_MAX_TOOL_CALLS_PER_TURN`) → `limit_reached`, turn state
+     `tool_call_limit`;
+   - unknown name → `unknown_tool`; invalid JSON/arguments → `invalid_arguments` (with
+     safe issues); both recorded as failed activities;
+   - policy deny → `denied`; require approval → an `ApprovalRequest` is created, an
+     `approval_request` activity (`awaiting_approval`) is recorded and the model receives
+     `{"status": "approval_required", "approval_id", "action", "message": "Not done yet…"}`;
+   - **duplicate write protection:** a `write` tool called again with identical (canonical
+     JSON) arguments in the same turn is not executed again → `duplicate`;
+   - otherwise `execute_tool()` → `succeeded` / `failed` / `timed_out`.
+   Each result is appended as a `tool` message (JSON payload) and the loop continues.
+4. Because tools are withheld on the last iteration and stray calls are ignored, the loop
+   always ends with a text answer. The `iteration_limit` state and its fixed "stopped before
+   finishing" message remain only as a defensive guard.
+
+Outputs a `TurnResult`: final message, new messages (assistant/tool) to persist, state,
+iterations, summed usage, model, per-call `ToolCallRecord`s (name, status, approval id) and
+internal **events** (`llm_request`, `llm_response`, `llm_retry`, `tool_call`, timestamped). Events are not
+sent in the chat response; they are kept in the turn's `chat_turn` activity `output`.
+LLM errors propagate to the service.
+
+### Conversation service (`app/conversations`)
+
+- **Repository** — every query is scoped by `user_id` (another user's conversation is
+  "not found"). Messages get `sequence = ++conversations.message_count` while the caller holds
+  the conversation row lock. `visible_messages()` returns only user/assistant messages with
+  non-empty text, oldest first.
+- **`send_message()`** — creates the conversation (the given title, else one from the first
+  message, ≤ 80 chars) or loads it with `SELECT … FOR NO KEY UPDATE` under
+  `lock_timeout = 5s` (PostgreSQL). Only one turn per conversation runs at a time: a send
+  that cannot get the lock within 5 s fails with `409 conversation_busy`. `FOR NO KEY UPDATE`
+  does not block inserts of rows referencing the conversation, so approving/rejecting
+  approvals and writing activity are not blocked by a running turn. It then reads the profile (timezone, autonomy;
+  default `ask_before_acting`), builds the context, appends the user message, runs the
+  orchestrator under `asyncio.timeout(AGENT_TURN_TIMEOUT_SECONDS)`, appends the new
+  assistant/tool messages (token usage and model stored on the final assistant message),
+  records a `chat_turn` activity and **commits once** — the turn is atomic.
+- **Failed turns** — on an `LLMError` or `agent_timeout` (504): roll back everything, then in
+  a fresh transaction save the user's message (re-creating a new conversation with the same
+  id and the given title if needed) and a failed `chat_turn` activity, and add `details.conversation_id` to the
+  error. If that fallback fails it is logged and the original error is still returned.
+  Any other exception rolls back and saves nothing.
+
+### Endpoints
+
+`app/api/v1/conversations.py`, `agent.py` and `approvals.py` are thin: they validate input
+with the schemas in `app/schemas`, resolve `CurrentUser`, call the service/repository and
+return response schemas. One `LLMProvider` is created per request (`get_llm_provider`) and
+closed afterwards. See [api.md](api.md) for the full contract.
 
 ## Database
 
@@ -187,7 +524,19 @@ they own.
 | Schedule (`schedules`) | plan_date, status, summary, blocks (JSON list) | unique (user_id, plan_date): one plan per user per day | cascades with user |
 | CalendarEvent (`calendar_events`) | title, description, location, starts_at, ends_at, is_all_day, source, external_id | unique (user_id, source, external_id); ends_at ≥ starts_at; index (user_id, starts_at) | optional integration and task, both `SET NULL` |
 | Integration (`integrations`) | provider, status, account_label, external_account_id, scopes (JSON list), encrypted_credentials, token_expires_at, last_synced_at, last_error | unique (user_id, provider); index (user_id, status) | its calendar events survive deletion (`SET NULL`) |
-| AgentActivity (`agent_activities`) | agent, action, status, summary, input/output (JSON), error_message, requires_approval, started_at, completed_at | indexes (user_id, created_at DESC), (user_id, status) | optional task (`SET NULL`) |
+| AgentActivity (`agent_activities`) | agent, action, status, summary, input/output (JSON), error_message, requires_approval, started_at, completed_at; Phase 3: activity_type, tool_name, duration_ms, conversation_id | indexes (user_id, created_at DESC), (user_id, status), (conversation_id) | optional task and conversation (both `SET NULL`) |
+| Conversation (`conversations`) | title, status (`active`/`archived`), last_message_at, message_count (highest message sequence used) | index (user_id, last_message_at DESC) | cascades with user; owns its messages |
+| Message (`messages`) | sequence, role (`system`/`user`/`assistant`/`tool`), content, metadata (JSON, internal), token_usage (JSON), created_at | unique (conversation_id, sequence) | `CASCADE` with its conversation |
+| ApprovalRequest (`approval_requests`) | action, tool_name, arguments (JSON), status, expires_at, resolved_at, result (JSON), error_message | indexes (user_id, status), (conversation_id) | cascades with user; conversation `SET NULL` |
+
+**Phase 3 notes.** Messages are ordered by `sequence` (1, 2, 3, … per conversation), not by
+timestamp; the next value comes from `conversations.message_count`, incremented under a row
+lock, and the unique (conversation_id, sequence) constraint rejects duplicates. The
+`metadata` column (ORM attribute `meta`, because `metadata` is reserved by SQLAlchemy) holds
+internal data — tool calls on assistant messages, `tool_call_id`/name on tool messages — and is
+never returned verbatim by the API. `ApprovalRequest` status is one of `pending`, `approved`,
+`rejected`, `expired`, `executed`, `failed`. Existing activity rows get
+`activity_type='tool_execution'` by default.
 
 The (user_id, source, external_id) unique constraints make imports from external sources
 idempotent; manual records have a NULL `external_id`, and NULLs never collide in PostgreSQL.
@@ -196,7 +545,8 @@ arrives with the OAuth phase, so nothing writes it yet.
 
 Enums: `TaskStatus`, `Priority`, `ProjectStatus`, `DataSource` (manual, agent, gmail,
 google_classroom, google_calendar, github, whatsapp, notion), `ScheduleStatus`,
-`AutonomyLevel`, `IntegrationProvider`, `IntegrationStatus`, `AgentActivityStatus` — see
+`AutonomyLevel`, `IntegrationProvider`, `IntegrationStatus`, `AgentActivityStatus`, and in
+Phase 3 `ConversationStatus`, `MessageRole`, `ActivityType`, `ApprovalStatus` — see
 `app/models/enums.py`.
 
 ### Changes from the Prisma draft
@@ -220,7 +570,16 @@ reference, not a specification. It is not read by anything. Differences:
 Still planned (not in the schema yet):
 
 - **ScheduledJob** — durable record of cron-triggered job runs (Phase 8).
-- **ApprovalRequest** — pending/approved/rejected sensitive agent actions (Phase 3+).
+
+### Migrations
+
+| Revision | File | Adds |
+| --- | --- | --- |
+| `6fe2bb289b8d` | `20261222_6fe2bb289b8d_initial_schema.py` | the eight Phase 2 tables |
+| `2a37b101d4a5` | `20261222_2a37b101d4a5_conversations_approvals_and_activity_.py` | `conversations`, `messages`, `approval_requests`; `agent_activities.conversation_id` (FK `SET NULL`, indexed), `activity_type`, `tool_name`, `duration_ms` |
+
+Apply with `uv run alembic upgrade head`; the downgrade drops the three tables and four
+columns.
 
 ### Verification status
 
@@ -233,4 +592,8 @@ test with cleanup. `upgrade` → `downgrade` → `upgrade` was verified on a loc
 
 - Never fabricate integration or AI results; surface errors (`service_unavailable`) instead.
 - Sensitive agent actions require approval; every agent action is recorded in AgentActivity.
+- The model only requests; the server validates, authorizes and executes. Approval comes only
+  from an authenticated API call.
+- Every query and tool is scoped by the authenticated user's id; client-supplied user ids are
+  never trusted.
 - Secrets come only from environment variables; stored credentials are encrypted.
