@@ -11,7 +11,7 @@ from app.agent.context import (
     message_to_llm,
     trim_history,
 )
-from app.agent.prompts import SYSTEM_PROMPT
+from app.agent.prompts import CHANNEL_STYLE, SYSTEM_PROMPT
 from app.ai.types import LLMMessage, ToolCall
 from app.models import Message, MessageRole
 from tests.fakes import FIXED_NOW
@@ -74,6 +74,47 @@ def test_system_prompt_invents_nothing() -> None:
     assert "{" not in prompt and "}" not in prompt
     assert "@" not in prompt
     assert "name is" not in prompt
+
+
+def test_default_channel_is_api_without_style() -> None:
+    assert DHAKA.channel == "api"
+    prompt = build_system_prompt(DHAKA, FIXED_NOW)
+    assert CHANNEL_STYLE["telegram"] not in prompt
+    assert "Telegram" not in prompt
+
+
+def test_api_channel_prompt_is_unchanged() -> None:
+    explicit = UserContext(None, "Asia/Dhaka", False, channel="api")
+    assert build_system_prompt(explicit, FIXED_NOW) == build_system_prompt(DHAKA, FIXED_NOW)
+
+
+def test_telegram_channel_appends_style() -> None:
+    base = build_system_prompt(DHAKA, FIXED_NOW)
+    telegram = build_system_prompt(
+        UserContext(None, "Asia/Dhaka", False, channel="telegram"), FIXED_NOW
+    )
+    assert telegram == f"{base}\n\n{CHANNEL_STYLE['telegram']}"
+    assert "Telegram" in telegram
+    assert "{" not in telegram and "}" not in telegram
+
+
+def test_unknown_channel_gets_no_style() -> None:
+    other = UserContext(None, "Asia/Dhaka", False, channel="sms")
+    assert build_system_prompt(other, FIXED_NOW) == build_system_prompt(DHAKA, FIXED_NOW)
+
+
+def test_build_context_carries_telegram_style_in_system_message() -> None:
+    user = UserContext(None, "Asia/Dhaka", False, channel="telegram")
+    messages = build_context(
+        user=user,
+        history=[],
+        user_message="hi",
+        now=FIXED_NOW,
+        max_history_messages=10,
+        max_history_tokens=1000,
+    )
+    assert messages[0].role == "system"
+    assert (messages[0].content or "").endswith(CHANNEL_STYLE["telegram"])
 
 
 # --- history conversion --------------------------------------------------------------------

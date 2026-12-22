@@ -80,6 +80,9 @@ ISOLATED_ENV_VARS = (
     "OWNER_EMAIL",
     "DEV_AUTH_ENABLED",
     "VERCEL",  # set on the Vercel platform; disables dev auth
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_WEBHOOK_SECRET",
+    "TELEGRAM_WEBHOOK_URL",
 )
 
 

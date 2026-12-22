@@ -1,7 +1,14 @@
 """Model registration and schema metadata (no database needed)."""
 
 import pytest
-from sqlalchemy import CheckConstraint, DateTime, ForeignKeyConstraint, UniqueConstraint, Uuid
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    DateTime,
+    ForeignKeyConstraint,
+    UniqueConstraint,
+    Uuid,
+)
 
 import app.models  # noqa: F401  (registers every table)
 from app.database.base import Base
@@ -19,10 +26,15 @@ EXPECTED_TABLES = {
     "conversations",
     "messages",
     "approval_requests",
+    # Phase 4
+    "telegram_accounts",
+    "telegram_link_codes",
+    "telegram_updates",
+    "notifications",
 }
 
 # Tables without an updated_at column (append-only rows).
-APPEND_ONLY_TABLES = {"messages"}
+APPEND_ONLY_TABLES = {"messages", "telegram_link_codes"}
 
 EXPECTED_INDEXES = {
     "users": {"uq_users_email_lower"},
@@ -52,6 +64,13 @@ EXPECTED_INDEXES = {
         "ix_approval_requests_conversation_id",
         "ix_approval_requests_user_id_status",
     },
+    "telegram_accounts": set(),
+    "telegram_link_codes": {"ix_telegram_link_codes_user_id_created_at"},
+    "telegram_updates": {"ix_telegram_updates_telegram_user_id_created_at"},
+    "notifications": {
+        "ix_notifications_status_next_attempt_at",
+        "ix_notifications_user_id_created_at",
+    },
 }
 
 EXPECTED_UNIQUES = {
@@ -64,6 +83,13 @@ EXPECTED_UNIQUES = {
     "messages": {"uq_messages_conversation_id_sequence"},
     "conversations": set(),
     "approval_requests": set(),
+    "telegram_accounts": {
+        "uq_telegram_accounts_telegram_user_id",
+        "uq_telegram_accounts_user_id",
+    },
+    "telegram_link_codes": {"uq_telegram_link_codes_code_hash"},
+    "telegram_updates": {"uq_telegram_updates_telegram_update_id"},
+    "notifications": {"uq_notifications_user_id_dedupe_key"},
 }
 
 EXPECTED_CHECKS = {
@@ -86,9 +112,20 @@ EXPECTED_CHECKS = {
         "ck_calendar_events_calendar_event_source",
         "ck_calendar_events_time_order",
     },
-    "conversations": {"ck_conversations_conversation_status"},
+    "conversations": {
+        "ck_conversations_conversation_channel",
+        "ck_conversations_conversation_status",
+    },
     "messages": {"ck_messages_message_role"},
     "approval_requests": {"ck_approval_requests_approval_status"},
+    "telegram_accounts": set(),
+    "telegram_link_codes": set(),
+    "telegram_updates": {"ck_telegram_updates_telegram_update_status"},
+    "notifications": {
+        "ck_notifications_notification_channel",
+        "ck_notifications_notification_status",
+        "ck_notifications_notification_type",
+    },
 }
 
 # (table, column) -> (referred table, ON DELETE)
@@ -110,6 +147,10 @@ EXPECTED_FKS = {
     ("messages", "conversation_id"): ("conversations", "CASCADE"),
     ("approval_requests", "user_id"): ("users", "CASCADE"),
     ("approval_requests", "conversation_id"): ("conversations", "SET NULL"),
+    ("telegram_accounts", "user_id"): ("users", "CASCADE"),
+    ("telegram_accounts", "conversation_id"): ("conversations", "SET NULL"),
+    ("telegram_link_codes", "user_id"): ("users", "CASCADE"),
+    ("notifications", "user_id"): ("users", "CASCADE"),
 }
 
 
@@ -246,3 +287,99 @@ def test_agent_activity_phase3_columns() -> None:
         assert table.c[name].nullable
     assert not table.c["activity_type"].nullable
     assert table.c["activity_type"].server_default is not None
+
+
+# --- Phase 4 -----------------------------------------------------------------------------------
+
+MESSAGING_PROVIDER_COLUMNS = [
+    ("integrations", "provider"),
+    ("projects", "source"),
+    ("tasks", "source"),
+    ("calendar_events", "source"),
+]
+
+
+@pytest.mark.parametrize(("table_name", "column"), MESSAGING_PROVIDER_COLUMNS)
+def test_telegram_replaces_whatsapp(table_name: str, column: str) -> None:
+    enums = set(getattr(Base.metadata.tables[table_name].c[column].type, "enums", []))
+    assert "telegram" in enums
+    assert "whatsapp" not in enums
+
+
+@pytest.mark.parametrize(
+    ("table_name", "column", "values"),
+    [
+        ("conversations", "channel", {"api", "telegram"}),
+        ("telegram_updates", "processing_status", {"processing", "processed", "ignored", "failed"}),
+        ("notifications", "channel", {"telegram"}),
+        ("notifications", "status", {"queued", "sending", "sent", "failed", "unknown"}),
+        (
+            "notifications",
+            "notification_type",
+            {
+                "test",
+                "system",
+                "reminder",
+                "task",
+                "schedule",
+                "briefing",
+                "agent_result",
+                "approval_request",
+                "approval_result",
+            },
+        ),
+    ],
+)
+def test_phase4_enum_columns_store_values(table_name: str, column: str, values: set[str]) -> None:
+    col_type = Base.metadata.tables[table_name].c[column].type
+    assert set(getattr(col_type, "enums", [])) == values
+    assert getattr(col_type, "native_enum", True) is False
+
+
+@pytest.mark.parametrize(
+    ("table_name", "column"),
+    [
+        ("telegram_accounts", "telegram_user_id"),
+        ("telegram_accounts", "telegram_chat_id"),
+        ("telegram_link_codes", "used_by_telegram_user_id"),
+        ("telegram_updates", "telegram_update_id"),
+        ("telegram_updates", "telegram_user_id"),
+    ],
+)
+def test_telegram_ids_are_bigint(table_name: str, column: str) -> None:
+    assert isinstance(Base.metadata.tables[table_name].c[column].type, BigInteger)
+
+
+def test_notification_dedupe_unique_columns() -> None:
+    table = Base.metadata.tables["notifications"]
+    (uq,) = (c for c in table.constraints if isinstance(c, UniqueConstraint))
+    assert [c.name for c in uq.columns] == ["user_id", "dedupe_key"]
+    assert table.c["dedupe_key"].nullable
+
+
+def test_notification_user_index_orders_created_desc() -> None:
+    indexes = {str(i.name): i for i in Base.metadata.tables["notifications"].indexes}
+    rendered = [str(e).lower() for e in indexes["ix_notifications_user_id_created_at"].expressions]
+    assert rendered[0].endswith("user_id")
+    assert "created_at desc" in rendered[1]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "column", "default"),
+    [
+        ("conversations", "channel", "api"),
+        ("telegram_accounts", "is_active", "true"),
+        ("telegram_updates", "processing_status", "processing"),
+        ("telegram_updates", "attempts", "1"),
+        ("notifications", "status", "queued"),
+        ("notifications", "attempts", "0"),
+        ("notifications", "payload", "'{}'"),
+    ],
+)
+def test_phase4_server_defaults(table_name: str, column: str, default: str) -> None:
+    col = Base.metadata.tables[table_name].c[column]
+    assert not col.nullable
+    server_default = col.server_default
+    assert server_default is not None
+    arg = getattr(server_default, "arg", None)
+    assert str(getattr(arg, "text", arg)) == default

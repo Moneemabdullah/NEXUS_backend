@@ -76,7 +76,16 @@ async def test_create_without_message(client: httpx.AsyncClient, provider: FakeP
     conv = data["conversation"]
     assert conv["title"] == "Plans" and conv["status"] == "active"
     assert conv["last_message_at"] is None
-    assert set(conv) == {"id", "title", "status", "created_at", "updated_at", "last_message_at"}
+    assert set(conv) == {
+        "id",
+        "title",
+        "status",
+        "channel",
+        "created_at",
+        "updated_at",
+        "last_message_at",
+    }
+    assert conv["channel"] == "api"
     assert provider.calls == []
 
 

@@ -31,7 +31,12 @@ from app.database.engine import build_engine
 from app.database.health import check_database
 from app.database.url import to_sqlalchemy_url
 from tests.conftest import TEST_DATABASE_URL_ENV, make_settings
-from tests.test_db_models import EXPECTED_CHECKS, EXPECTED_INDEXES, EXPECTED_TABLES
+from tests.test_db_models import (
+    EXPECTED_CHECKS,
+    EXPECTED_INDEXES,
+    EXPECTED_TABLES,
+    EXPECTED_UNIQUES,
+)
 
 pytestmark = pytest.mark.postgres
 
@@ -167,6 +172,9 @@ def test_migrated_schema_has_named_indexes_and_checks(engine: Engine) -> None:
             assert expected <= names, table
         for table, expected in EXPECTED_CHECKS.items():
             names = {ck["name"] for ck in insp.get_check_constraints(table)}
+            assert names == expected, table
+        for table, expected in EXPECTED_UNIQUES.items():
+            names = {uq["name"] for uq in insp.get_unique_constraints(table)}
             assert names == expected, table
         types = {
             (col["name"]): str(col["type"])
@@ -635,3 +643,434 @@ def test_phase3_migration_downgrade_removes_only_phase3(server_url: URL) -> None
                 assert set(inspect(c).get_table_names()) == EXPECTED_TABLES | {"alembic_version"}
         finally:
             eng.dispose()
+
+
+# --- Phase 4: Telegram channel and notifications ---------------------------------------------
+
+PHASE3_REVISION = "2a37b101d4a5"
+PHASE4_TABLES = {"telegram_accounts", "telegram_link_codes", "telegram_updates", "notifications"}
+BIG_TELEGRAM_ID = 2**31 + 12_345  # beyond a 32-bit INTEGER
+# (table, CHECK constraint) pairs whose messaging value changed from whatsapp to telegram.
+MESSAGING_CHECKS = [
+    ("integrations", "ck_integrations_integration_provider"),
+    ("projects", "ck_projects_project_source"),
+    ("tasks", "ck_tasks_task_source"),
+    ("calendar_events", "ck_calendar_events_calendar_event_source"),
+]
+
+
+def insert_telegram_account(
+    conn: Connection,
+    user_id: uuid.UUID,
+    telegram_user_id: int,
+    conversation_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    account_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO telegram_accounts "
+            "(id, user_id, telegram_user_id, telegram_chat_id, linked_at, conversation_id) "
+            "VALUES (:id, :u, :tg, :tg, now(), :c)"
+        ),
+        {"id": account_id, "u": user_id, "tg": telegram_user_id, "c": conversation_id},
+    )
+    return account_id
+
+
+def insert_link_code(conn: Connection, user_id: uuid.UUID) -> uuid.UUID:
+    code_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO telegram_link_codes (id, user_id, code_hash, expires_at) "
+            "VALUES (:id, :u, :h, now() + interval '10 minutes')"
+        ),
+        {"id": code_id, "u": user_id, "h": uuid.uuid4().hex * 2},
+    )
+    return code_id
+
+
+def insert_update(
+    conn: Connection, update_id: int, telegram_user_id: int | None = None
+) -> uuid.UUID:
+    row_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO telegram_updates (id, telegram_update_id, update_type, telegram_user_id) "
+            "VALUES (:id, :upd, 'message', :tg)"
+        ),
+        {"id": row_id, "upd": update_id, "tg": telegram_user_id},
+    )
+    return row_id
+
+
+def insert_notification(
+    conn: Connection, user_id: uuid.UUID, dedupe_key: str | None = None
+) -> uuid.UUID:
+    notification_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO notifications "
+            "(id, user_id, channel, notification_type, title, message, dedupe_key) "
+            "VALUES (:id, :u, 'telegram', 'test', 't', 'm', :k)"
+        ),
+        {"id": notification_id, "u": user_id, "k": dedupe_key},
+    )
+    return notification_id
+
+
+def check_definition(c: Connection, name: str) -> str:
+    return str(
+        c.execute(
+            text("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = :n"),
+            {"n": name},
+        ).scalar_one()
+    )
+
+
+def test_phase4_downgrade_removes_only_phase4_and_reupgrades(server_url: URL) -> None:
+    with temporary_database(server_url) as url:
+        cfg = alembic_config(url)
+        eng = create_engine(url, poolclass=NullPool)
+        try:
+            command.upgrade(cfg, "head")
+            command.downgrade(cfg, PHASE3_REVISION)
+            with eng.connect() as c:
+                insp = inspect(c)
+                assert set(insp.get_table_names()) == (EXPECTED_TABLES - PHASE4_TABLES) | {
+                    "alembic_version"
+                }
+                assert "channel" not in {col["name"] for col in insp.get_columns("conversations")}
+                for _table, name in MESSAGING_CHECKS:
+                    definition = check_definition(c, name)
+                    assert "'whatsapp'" in definition and "'telegram'" not in definition, name
+            command.upgrade(cfg, "head")
+            with eng.connect() as c:
+                assert set(inspect(c).get_table_names()) == EXPECTED_TABLES | {"alembic_version"}
+                for _table, name in MESSAGING_CHECKS:
+                    definition = check_definition(c, name)
+                    assert "'telegram'" in definition and "'whatsapp'" not in definition, name
+                context = MigrationContext.configure(c, opts={"compare_type": True})
+                assert compare_metadata(context, Base.metadata) == []
+        finally:
+            eng.dispose()
+
+
+def test_whatsapp_rows_become_telegram_and_revert(server_url: URL) -> None:
+    with temporary_database(server_url) as url:
+        cfg = alembic_config(url)
+        eng = create_engine(url, poolclass=NullPool)
+        try:
+            command.upgrade(cfg, PHASE3_REVISION)
+            with eng.begin() as c:
+                user_id = insert_user(c)
+                task_id = insert_task(c, user_id, source="whatsapp", external_id="wa-1")
+                kept_id = insert_task(c, user_id, source="github", external_id="gh-1")
+                project_id, event_id, integration_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+                c.execute(
+                    text(
+                        "INSERT INTO projects (id, user_id, name, source) "
+                        "VALUES (:id, :u, 'p', 'whatsapp')"
+                    ),
+                    {"id": project_id, "u": user_id},
+                )
+                c.execute(
+                    text(
+                        "INSERT INTO calendar_events (id, user_id, title, starts_at, ends_at, "
+                        "source) VALUES (:id, :u, 'e', now(), now(), 'whatsapp')"
+                    ),
+                    {"id": event_id, "u": user_id},
+                )
+                c.execute(
+                    text(
+                        "INSERT INTO integrations (id, user_id, provider) "
+                        "VALUES (:id, :u, 'whatsapp')"
+                    ),
+                    {"id": integration_id, "u": user_id},
+                )
+
+            def values() -> dict[str, str]:
+                with eng.connect() as c:
+                    return {
+                        "task": c.execute(
+                            text("SELECT source FROM tasks WHERE id = :id"), {"id": task_id}
+                        ).scalar_one(),
+                        "kept": c.execute(
+                            text("SELECT source FROM tasks WHERE id = :id"), {"id": kept_id}
+                        ).scalar_one(),
+                        "project": c.execute(
+                            text("SELECT source FROM projects WHERE id = :id"), {"id": project_id}
+                        ).scalar_one(),
+                        "event": c.execute(
+                            text("SELECT source FROM calendar_events WHERE id = :id"),
+                            {"id": event_id},
+                        ).scalar_one(),
+                        "integration": c.execute(
+                            text("SELECT provider FROM integrations WHERE id = :id"),
+                            {"id": integration_id},
+                        ).scalar_one(),
+                    }
+
+            command.upgrade(cfg, "head")
+            assert values() == {
+                "task": "telegram",
+                "kept": "github",
+                "project": "telegram",
+                "event": "telegram",
+                "integration": "telegram",
+            }
+
+            command.downgrade(cfg, PHASE3_REVISION)
+            assert values() == {
+                "task": "whatsapp",
+                "kept": "github",
+                "project": "whatsapp",
+                "event": "whatsapp",
+                "integration": "whatsapp",
+            }
+        finally:
+            eng.dispose()
+
+
+@pytest.mark.parametrize(
+    ("statement", "constraint"),
+    [
+        (
+            "INSERT INTO integrations (id, user_id, provider) VALUES (:id, :u, 'whatsapp')",
+            "ck_integrations_integration_provider",
+        ),
+        (
+            "INSERT INTO projects (id, user_id, name, source) VALUES (:id, :u, 'p', 'whatsapp')",
+            "ck_projects_project_source",
+        ),
+        (
+            "INSERT INTO tasks (id, user_id, title, source) VALUES (:id, :u, 't', 'whatsapp')",
+            "ck_tasks_task_source",
+        ),
+        (
+            "INSERT INTO calendar_events (id, user_id, title, starts_at, ends_at, source) "
+            "VALUES (:id, :u, 'e', now(), now(), 'whatsapp')",
+            "ck_calendar_events_calendar_event_source",
+        ),
+    ],
+)
+def test_whatsapp_rejected_after_upgrade(conn: Connection, statement: str, constraint: str) -> None:
+    user_id = insert_user(conn)
+    with pytest.raises(IntegrityError, match=constraint):
+        conn.execute(text(statement), {"id": uuid.uuid4(), "u": user_id})
+
+
+def test_telegram_accepted_as_provider_and_source(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    conn.execute(
+        text("INSERT INTO integrations (id, user_id, provider) VALUES (:id, :u, 'telegram')"),
+        {"id": uuid.uuid4(), "u": user_id},
+    )
+    insert_task(conn, user_id, source="telegram")
+    assert count(conn, "tasks", "source = 'telegram' AND user_id = :u", u=user_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("statement", "constraint"),
+    [
+        (
+            "INSERT INTO conversations (id, user_id, channel) VALUES (:id, :u, 'whatsapp')",
+            "ck_conversations_conversation_channel",
+        ),
+        (
+            "INSERT INTO notifications (id, user_id, channel, notification_type, title, message) "
+            "VALUES (:id, :u, 'email', 'test', 't', 'm')",
+            "ck_notifications_notification_channel",
+        ),
+        (
+            "INSERT INTO notifications (id, user_id, channel, notification_type, title, message) "
+            "VALUES (:id, :u, 'telegram', 'spam', 't', 'm')",
+            "ck_notifications_notification_type",
+        ),
+        (
+            "INSERT INTO notifications "
+            "(id, user_id, channel, notification_type, title, message, status) "
+            "VALUES (:id, :u, 'telegram', 'test', 't', 'm', 'delivered')",
+            "ck_notifications_notification_status",
+        ),
+        (
+            "INSERT INTO telegram_updates (id, telegram_update_id, update_type, processing_status) "
+            "VALUES (:id, 1, 'message', 'done')",
+            "ck_telegram_updates_telegram_update_status",
+        ),
+    ],
+)
+def test_phase4_enum_checks(conn: Connection, statement: str, constraint: str) -> None:
+    user_id = insert_user(conn)
+    with pytest.raises(IntegrityError, match=constraint):
+        conn.execute(text(statement), {"id": uuid.uuid4(), "u": user_id})
+
+
+def test_telegram_update_id_unique(conn: Connection) -> None:
+    insert_update(conn, BIG_TELEGRAM_ID)
+    insert_update(conn, BIG_TELEGRAM_ID + 1)
+    with pytest.raises(IntegrityError, match="uq_telegram_updates_telegram_update_id"):
+        insert_update(conn, BIG_TELEGRAM_ID)
+
+
+def test_telegram_user_id_unique_across_users(conn: Connection) -> None:
+    insert_telegram_account(conn, insert_user(conn), BIG_TELEGRAM_ID)
+    other = insert_user(conn, "other@example.com")
+    with pytest.raises(IntegrityError, match="uq_telegram_accounts_telegram_user_id"):
+        insert_telegram_account(conn, other, BIG_TELEGRAM_ID)
+
+
+def test_one_telegram_account_per_user(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    insert_telegram_account(conn, user_id, BIG_TELEGRAM_ID)
+    with pytest.raises(IntegrityError, match="uq_telegram_accounts_user_id"):
+        insert_telegram_account(conn, user_id, BIG_TELEGRAM_ID + 1)
+
+
+def test_link_code_hash_unique(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    sql = text(
+        "INSERT INTO telegram_link_codes (id, user_id, code_hash, expires_at) "
+        "VALUES (:id, :u, 'same-hash', now())"
+    )
+    conn.execute(sql, {"id": uuid.uuid4(), "u": user_id})
+    with pytest.raises(IntegrityError, match="uq_telegram_link_codes_code_hash"):
+        conn.execute(sql, {"id": uuid.uuid4(), "u": user_id})
+
+
+def test_notification_dedupe_unique_per_user_nulls_allowed(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    other = insert_user(conn, "other@example.com")
+    insert_notification(conn, user_id)
+    insert_notification(conn, user_id)  # NULL dedupe_key never collides
+    insert_notification(conn, user_id, "approval:1")
+    insert_notification(conn, other, "approval:1")  # same key for another user is fine
+    assert count(conn, "notifications", "user_id = :u", u=user_id) == 3
+    with pytest.raises(IntegrityError, match="uq_notifications_user_id_dedupe_key"):
+        insert_notification(conn, user_id, "approval:1")
+
+
+def test_phase4_server_defaults(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    conversation_id = insert_conversation(conn, user_id)
+    account_id = insert_telegram_account(conn, user_id, BIG_TELEGRAM_ID)
+    update_id = insert_update(conn, 1)
+    notification_id = insert_notification(conn, user_id)
+    code_id = insert_link_code(conn, user_id)
+
+    assert conn.execute(
+        text("SELECT channel FROM conversations WHERE id = :id"), {"id": conversation_id}
+    ).one() == ("api",)
+    account = conn.execute(
+        text("SELECT is_active, created_at, updated_at FROM telegram_accounts WHERE id = :id"),
+        {"id": account_id},
+    ).one()
+    assert account.is_active is True and account.created_at.tzinfo is not None
+    update = conn.execute(
+        text(
+            "SELECT processing_status, attempts, outcome, processed_at "
+            "FROM telegram_updates WHERE id = :id"
+        ),
+        {"id": update_id},
+    ).one()
+    assert tuple(update) == ("processing", 1, None, None)
+    notification = conn.execute(
+        text(
+            "SELECT status, attempts, payload, pg_typeof(payload)::text AS kind, dedupe_key, "
+            "sent_at FROM notifications WHERE id = :id"
+        ),
+        {"id": notification_id},
+    ).one()
+    assert tuple(notification) == ("queued", 0, {}, "jsonb", None, None)
+    code = conn.execute(
+        text("SELECT used_at, revoked_at, created_at FROM telegram_link_codes WHERE id = :id"),
+        {"id": code_id},
+    ).one()
+    assert code.used_at is None and code.revoked_at is None and code.created_at is not None
+
+
+def test_bigint_holds_large_telegram_ids(conn: Connection) -> None:
+    huge = 2**53 + 7  # far beyond INTEGER; Telegram ids can exceed 2^31
+    user_id = insert_user(conn)
+    insert_telegram_account(conn, user_id, huge)
+    insert_update(conn, huge, telegram_user_id=huge)
+    conn.execute(
+        text("UPDATE telegram_link_codes SET used_by_telegram_user_id = :tg WHERE id = :id"),
+        {"tg": huge, "id": insert_link_code(conn, user_id)},
+    )
+    assert conn.execute(
+        text("SELECT telegram_user_id, telegram_chat_id FROM telegram_accounts WHERE user_id = :u"),
+        {"u": user_id},
+    ).one() == (huge, huge)
+    assert conn.execute(
+        text("SELECT telegram_update_id, telegram_user_id FROM telegram_updates")
+    ).one() == (huge, huge)
+    assert (
+        conn.execute(
+            text("SELECT used_by_telegram_user_id FROM telegram_link_codes WHERE user_id = :u"),
+            {"u": user_id},
+        ).scalar_one()
+        == huge
+    )
+    types = {
+        (r.table_name, r.column_name): r.data_type
+        for r in conn.execute(
+            text(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND column_name IN "
+                "('telegram_user_id', 'telegram_chat_id', 'telegram_update_id', "
+                "'used_by_telegram_user_id')"
+            )
+        )
+    }
+    assert types == {
+        ("telegram_accounts", "telegram_user_id"): "bigint",
+        ("telegram_accounts", "telegram_chat_id"): "bigint",
+        ("telegram_updates", "telegram_update_id"): "bigint",
+        ("telegram_updates", "telegram_user_id"): "bigint",
+        ("telegram_link_codes", "used_by_telegram_user_id"): "bigint",
+    }
+
+
+def test_delete_user_cascades_phase4_rows(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    keep_id = insert_user(conn, "keep@example.com")
+    insert_telegram_account(conn, user_id, BIG_TELEGRAM_ID, insert_conversation(conn, user_id))
+    insert_link_code(conn, user_id)
+    insert_notification(conn, user_id, "k")
+    insert_telegram_account(conn, keep_id, BIG_TELEGRAM_ID + 1)
+    insert_link_code(conn, keep_id)
+    insert_notification(conn, keep_id, "k")
+    insert_update(conn, 42, telegram_user_id=BIG_TELEGRAM_ID)
+
+    conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
+
+    for table in ("telegram_accounts", "telegram_link_codes", "notifications"):
+        assert count(conn, table, "user_id = :u", u=user_id) == 0, table
+        assert count(conn, table, "user_id = :u", u=keep_id) == 1, table
+    # Updates are a ledger keyed by Telegram id, not by user: they survive.
+    assert count(conn, "telegram_updates") == 1
+
+
+def test_delete_conversation_nulls_telegram_account_conversation(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    conversation_id = insert_conversation(conn, user_id)
+    account_id = insert_telegram_account(conn, user_id, BIG_TELEGRAM_ID, conversation_id)
+    conn.execute(text("DELETE FROM conversations WHERE id = :id"), {"id": conversation_id})
+    assert conn.execute(
+        text("SELECT conversation_id, is_active FROM telegram_accounts WHERE id = :id"),
+        {"id": account_id},
+    ).one() == (None, True)
+
+
+def test_notification_index_is_descending_on_created_at(conn: Connection) -> None:
+    indexdef = conn.execute(
+        text(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE indexname = 'ix_notifications_user_id_created_at'"
+        )
+    ).scalar_one()
+    assert "(user_id, created_at DESC)" in indexdef
+
+
+def test_alembic_check_reports_no_drift(db_url: URL) -> None:
+    command.check(alembic_config(db_url))  # raises AutogenerateDiffsDetected on drift

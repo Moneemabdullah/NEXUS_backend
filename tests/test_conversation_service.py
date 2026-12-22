@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.orchestrator import ToolCallStatus, TurnState
 from app.agent.policy import PermissionPolicy
-from app.agent.prompts import SYSTEM_PROMPT
+from app.agent.prompts import CHANNEL_STYLE, SYSTEM_PROMPT
 from app.ai.errors import LLMProviderError, LLMRateLimitError
 from app.conversations.service import TITLE_LENGTH, AgentTimeoutError, ConversationService
 from app.core.config import Settings
@@ -24,6 +24,7 @@ from app.models import (
     ApprovalRequest,
     AutonomyLevel,
     Conversation,
+    ConversationChannel,
     Message,
     MessageRole,
     Task,
@@ -422,3 +423,103 @@ async def test_rollback_failure_invalidates_session_and_reraises(
     assert invalidated == [True]
     # The failure record was skipped (no usable session), so no conversation_id was added.
     assert "conversation_id" not in (info.value.details or {})
+
+
+# --- channel (Phase 4) ---------------------------------------------------------------------
+
+TELEGRAM_STYLE = CHANNEL_STYLE["telegram"]
+
+
+async def stored_channel(factory: Factory, conversation_id: Any) -> ConversationChannel:
+    async with factory() as s:
+        conv = await s.get(Conversation, uuid.UUID(str(conversation_id)))
+        assert conv is not None
+        return conv.channel
+
+
+def system_prompt(provider: FakeProvider, index: int = 0) -> str:
+    system = provider.calls[index].messages[0]
+    assert system.role == "system"
+    return system.content or ""
+
+
+async def test_default_channel_is_api_without_telegram_style(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, provider = service(session, user, text("hi"))
+    outcome = await svc.send_message("hello")
+    assert outcome.conversation.channel is ConversationChannel.API
+    assert await stored_channel(factory, outcome.conversation.id) is ConversationChannel.API
+    assert TELEGRAM_STYLE not in system_prompt(provider)
+
+
+async def test_telegram_channel_persists_on_create_and_styles_prompt(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, provider = service(session, user, text("hi"))
+    outcome = await svc.send_message("hello", channel=ConversationChannel.TELEGRAM)
+    assert outcome.conversation.channel is ConversationChannel.TELEGRAM
+    assert await stored_channel(factory, outcome.conversation.id) is ConversationChannel.TELEGRAM
+    prompt = system_prompt(provider)
+    assert prompt.startswith(SYSTEM_PROMPT.splitlines()[0])
+    assert prompt.endswith(TELEGRAM_STYLE)
+
+
+async def test_failed_turn_recreates_conversation_with_channel(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, _ = service(session, user, LLMProviderError("Upstream failed."))
+    with pytest.raises(LLMProviderError) as info:
+        await svc.send_message("hello", channel=ConversationChannel.TELEGRAM)
+    conv_id = info.value.details["conversation_id"]
+    assert await stored_channel(factory, conv_id) is ConversationChannel.TELEGRAM
+    msgs = await stored_messages(factory, uuid.UUID(conv_id))
+    assert [m.content for m in msgs] == ["hello"]
+
+
+async def test_failed_turn_default_channel_is_api(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, _ = service(session, user, LLMProviderError("Upstream failed."))
+    with pytest.raises(LLMProviderError) as info:
+        await svc.send_message("hello")
+    assert (
+        await stored_channel(factory, info.value.details["conversation_id"])
+        is ConversationChannel.API
+    )
+
+
+async def test_existing_api_conversation_keeps_channel(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, provider = service(session, user, text("a1"), text("a2"))
+    first = await svc.send_message("q1")
+    second = await svc.send_message(
+        "q2", conversation_id=first.conversation.id, channel=ConversationChannel.TELEGRAM
+    )
+    assert second.conversation.channel is ConversationChannel.API
+    assert await stored_channel(factory, first.conversation.id) is ConversationChannel.API
+    assert TELEGRAM_STYLE not in system_prompt(provider, 1)
+
+
+async def test_existing_telegram_conversation_keeps_channel_and_style(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, provider = service(session, user, text("a1"), text("a2"))
+    first = await svc.send_message("q1", channel=ConversationChannel.TELEGRAM)
+    # The default channel argument (API) does not change an existing conversation.
+    second = await svc.send_message("q2", conversation_id=first.conversation.id)
+    assert second.conversation.channel is ConversationChannel.TELEGRAM
+    assert await stored_channel(factory, first.conversation.id) is ConversationChannel.TELEGRAM
+    assert system_prompt(provider, 1).endswith(TELEGRAM_STYLE)
+
+
+async def test_failed_turn_on_existing_conversation_keeps_channel(
+    session: AsyncSession, user: User, factory: Factory
+) -> None:
+    svc, _ = service(session, user, text("a1"), LLMProviderError("Upstream failed."))
+    first = await svc.send_message("q1", channel=ConversationChannel.TELEGRAM)
+    with pytest.raises(LLMProviderError):
+        await svc.send_message("q2", conversation_id=first.conversation.id)
+    assert await stored_channel(factory, first.conversation.id) is ConversationChannel.TELEGRAM
+    assert await count(factory, Conversation) == 1
