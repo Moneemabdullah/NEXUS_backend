@@ -3,10 +3,11 @@
 import re
 from functools import lru_cache
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Request
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 APP_VERSION = "0.1.0"
@@ -14,6 +15,12 @@ DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 OFFICIAL_TELEGRAM_API_URL = "https://api.telegram.org"
 # Telegram allows 1-256 chars of A-Z a-z 0-9 _ -; NEXUS requires at least 32.
 _WEBHOOK_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}")
+# A Google sync request must end well before Vercel's maxDuration (300 s): budget plus the
+# worst overrun (one API request and one token refresh) plus this much post-sync work must
+# fit in SYNC_REQUEST_LIMIT_SECONDS. The sync lease (sync_state.DEFAULT_LEASE_SECONDS) is
+# longer than budget + 2 * API timeout for every valid configuration.
+SYNC_REQUEST_LIMIT_SECONDS = 280.0
+SYNC_OVERHEAD_SECONDS = 20.0
 
 
 class Settings(BaseSettings):
@@ -77,6 +84,44 @@ class Settings(BaseSettings):
     # stays queued with next_attempt_at for a later delivery run.
     notification_max_inline_retry_seconds: float = Field(default=3.0, ge=0, le=30)
 
+    # --- Google OAuth (Calendar, Classroom, Gmail; read-only) -------------------------------
+    google_client_id: str | None = None
+    # Never logged or returned.
+    google_client_secret: SecretStr | None = None
+    # Must exactly match an "Authorized redirect URI" of the OAuth client, e.g.
+    # https://nexus.example.com/api/v1/integrations/google/callback
+    google_redirect_uri: str | None = None
+    # One or more Fernet keys, comma-separated. The first encrypts; all decrypt (rotation).
+    # Generate: see docs/integrations/google.md ("Encryption key").
+    google_token_encryption_key: SecretStr | None = None
+    # Where the browser is sent after the OAuth callback (e.g. the admin panel). Optional:
+    # without it the callback answers with a small JSON document. Must be https (or
+    # http://localhost / http://127.0.0.1 outside production) without user:password@.
+    google_oauth_return_url: str | None = None
+    # Comma-separated Google account emails allowed to connect (lowercased). Blank: falls
+    # back to OWNER_EMAIL; with neither, production refuses to start the OAuth flow.
+    google_allowed_account_emails: Annotated[list[str] | None, NoDecode] = None
+    google_oauth_state_ttl_minutes: int = Field(default=10, ge=1, le=60)
+    google_api_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    # Wall-clock budget of one explicit synchronization request (Vercel maxDuration is 300).
+    # Capped at 200 so a request started just before the budget runs out (bounded by
+    # GOOGLE_API_TIMEOUT_SECONDS, at most 60) plus the post-sync work still fits.
+    google_sync_budget_seconds: float = Field(default=60.0, gt=0, le=200)
+    # Agent tools refresh a source on demand when its last successful sync is older than this.
+    google_sync_stale_minutes: int = Field(default=30, ge=1, le=24 * 60)
+    gmail_sync_max_messages: int = Field(default=100, ge=1, le=500)
+    gmail_sync_lookback_days: int = Field(default=14, ge=1, le=90)
+    calendar_sync_past_days: int = Field(default=7, ge=0, le=90)
+    calendar_sync_future_days: int = Field(default=60, ge=1, le=365)
+
+    # --- Weather (Open-Meteo, no key) ----------------------------------------------------
+    # A place name ("Dhaka") resolved with Open-Meteo geocoding, or "latitude,longitude".
+    weather_default_location: str | None = None
+    # IANA timezone for forecasts; defaults to DEFAULT_TIMEZONE.
+    weather_timezone: str | None = None
+    weather_cache_minutes: int = Field(default=30, ge=1, le=24 * 60)
+    weather_api_timeout_seconds: float = Field(default=8.0, gt=0, le=30)
+
     # --- Agent execution limits ------------------------------------------------------------
     agent_max_iterations: int = Field(default=6, ge=1, le=20)
     agent_max_tool_calls_per_turn: int = Field(default=8, ge=1, le=50)
@@ -96,6 +141,13 @@ class Settings(BaseSettings):
         "telegram_bot_token",
         "telegram_webhook_secret",
         "telegram_webhook_url",
+        "google_client_id",
+        "google_client_secret",
+        "google_redirect_uri",
+        "google_token_encryption_key",
+        "google_oauth_return_url",
+        "weather_default_location",
+        "weather_timezone",
         mode="before",
     )
     @classmethod
@@ -117,6 +169,84 @@ class Settings(BaseSettings):
         except (ZoneInfoNotFoundError, ValueError):
             raise ValueError(f"Unknown IANA timezone: {value}") from None
         return value
+
+    @field_validator("weather_timezone")
+    @classmethod
+    def _valid_weather_timezone(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"Unknown IANA timezone: {value}") from None
+        return value
+
+    @field_validator("google_allowed_account_emails", mode="before")
+    @classmethod
+    def _split_allowed_accounts(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = value.split(",")
+        if isinstance(value, list | tuple):
+            emails = [str(v).strip().lower() for v in value if str(v).strip()]
+            return emails or None
+        return value
+
+    @property
+    def google_allowed_accounts(self) -> frozenset[str] | None:
+        """Google account emails allowed to connect: GOOGLE_ALLOWED_ACCOUNT_EMAILS, else
+        OWNER_EMAIL (lowercased); None when neither is set (any account)."""
+        if self.google_allowed_account_emails:
+            return frozenset(self.google_allowed_account_emails)
+        if self.owner_email and self.owner_email.strip():
+            return frozenset({self.owner_email.strip().lower()})
+        return None
+
+    @property
+    def google_oauth_return_url_ok(self) -> bool:
+        """GOOGLE_OAUTH_RETURN_URL is unset, or https with a host (http only for localhost /
+        127.0.0.1 outside production), never with user:password@."""
+        if self.google_oauth_return_url is None:
+            return True
+        try:
+            parsed = urlsplit(self.google_oauth_return_url.strip())
+            hostname = parsed.hostname
+        except ValueError:
+            return False
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return False
+        secure = parsed.scheme == "https" and bool(hostname)
+        local = (
+            parsed.scheme == "http"
+            and hostname in ("localhost", "127.0.0.1")
+            and self.environment != "production"
+        )
+        return secure or local
+
+    @property
+    def google_oauth_configured(self) -> bool:
+        """Client id, secret and an https (or local http) redirect URI are all set."""
+        parsed = urlsplit(self.google_redirect_uri or "")
+        secure = parsed.scheme == "https" and bool(parsed.hostname)
+        local = (
+            parsed.scheme == "http"
+            and parsed.hostname in ("localhost", "127.0.0.1")
+            and not parsed.username
+            and not parsed.password
+            and self.environment != "production"
+        )
+        return bool(self.google_client_id and self.google_client_secret and (secure or local))
+
+    @property
+    def google_encryption_keys(self) -> list[str]:
+        """The configured Fernet keys, first = primary. Validity is checked by the cipher."""
+        raw = self.google_token_encryption_key
+        if raw is None:
+            return []
+        return [k.strip() for k in raw.get_secret_value().split(",") if k.strip()]
+
+    @property
+    def effective_weather_timezone(self) -> str:
+        return self.weather_timezone or self.default_timezone
 
     @property
     def telegram_webhook_secret_ok(self) -> bool:
@@ -162,6 +292,24 @@ class Settings(BaseSettings):
         if "*" in value:
             raise ValueError("Wildcard CORS origins are not allowed; list exact origins.")
         return value
+
+    @model_validator(mode="after")
+    def _sync_fits_request_limit(self) -> "Settings":
+        # The budget is checked between HTTP calls, so a sync can overrun it by one Google
+        # request plus one token refresh (each bounded by the API timeout); the remaining
+        # work (deadline refresh, notifications) gets SYNC_OVERHEAD_SECONDS.
+        worst = (
+            self.google_sync_budget_seconds
+            + 2 * self.google_api_timeout_seconds
+            + SYNC_OVERHEAD_SECONDS
+        )
+        if worst > SYNC_REQUEST_LIMIT_SECONDS:
+            raise ValueError(
+                "GOOGLE_SYNC_BUDGET_SECONDS + 2 * GOOGLE_API_TIMEOUT_SECONDS + "
+                f"{SYNC_OVERHEAD_SECONDS:g} must be at most {SYNC_REQUEST_LIMIT_SECONDS:g} "
+                "seconds (Vercel's maxDuration is 300)."
+            )
+        return self
 
     @property
     def docs_enabled(self) -> bool:

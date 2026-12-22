@@ -11,6 +11,7 @@ _PATTERNS = (
     re.compile(r"npg_[A-Za-z0-9]{8,}"),  # Neon passwords
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),  # GitHub tokens
     re.compile(r"ya29\.[A-Za-z0-9._-]{10,}"),  # Google OAuth access tokens
+    re.compile(r"1//[A-Za-z0-9_-]{20,}"),  # Google OAuth refresh tokens
     re.compile(r"(?i)(postgres(?:ql)?(?:\+\w+)?://[^:/\s]+:)[^@\s]+(@)"),
 )
 _SENSITIVE_KEYS = re.compile(

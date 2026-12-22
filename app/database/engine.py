@@ -37,6 +37,9 @@ def build_engine(settings: Settings) -> AsyncEngine:
         url,
         poolclass=NullPool,
         echo=settings.database_echo,
+        # Keep bound values (email subjects, encrypted credentials, ...) out of
+        # exception messages and tracebacks outside local development.
+        hide_parameters=settings.environment != "development",
         connect_args={
             "connect_timeout": settings.database_connect_timeout,
             "prepare_threshold": None,
