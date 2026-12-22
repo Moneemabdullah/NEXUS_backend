@@ -18,7 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import DataSource, enum_type
+from app.models.enums import DataSource, EventCategory, enum_type
 
 if TYPE_CHECKING:
     from app.models.integration import Integration
@@ -56,6 +56,26 @@ class CalendarEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         server_default=DataSource.MANUAL.value,
     )
     external_id: Mapped[str | None] = mapped_column(String(255))
+    # --- Phase 5: synced Google Calendar events -------------------------------------------
+    category: Mapped[EventCategory] = mapped_column(
+        enum_type(EventCategory, "event_category"),
+        nullable=False,
+        default=EventCategory.OTHER,
+        server_default=EventCategory.OTHER.value,
+    )
+    # How the category was decided: "calendar" (user setting), "keyword", "default".
+    category_source: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="default", server_default="default"
+    )
+    # Google event status: confirmed, tentative or cancelled.
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="confirmed", server_default="confirmed"
+    )
+    calendar_id: Mapped[str | None] = mapped_column(String(255))
+    html_link: Mapped[str | None] = mapped_column(Text)
+    timezone: Mapped[str | None] = mapped_column(String(64))
+    recurring_event_id: Mapped[str | None] = mapped_column(String(255))
+    external_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     user: Mapped[User] = relationship(back_populates="calendar_events")
     integration: Mapped[Integration | None] = relationship(back_populates="calendar_events")

@@ -50,6 +50,38 @@ class ScheduleStatus(StrEnum):
     COMPLETED = "completed"
 
 
+class EventCategory(StrEnum):
+    """What a calendar event is. Never assumed: derived from the user's per-calendar setting,
+    then keywords, else OTHER."""
+
+    UNIVERSITY = "university"
+    WORK = "work"
+    PERSONAL = "personal"
+    DEADLINE = "deadline"
+    OTHER = "other"
+
+
+class ExternalRecordType(StrEnum):
+    COURSE = "course"
+    COURSEWORK = "coursework"
+    ANNOUNCEMENT = "announcement"
+    EMAIL = "email"
+
+
+class DeadlineVerification(StrEnum):
+    """VERIFIED: an explicit due date from the source system (e.g. Classroom dueDate).
+    INFERRED: extracted from free text or heuristics; never shown as confirmed."""
+
+    VERIFIED = "verified"
+    INFERRED = "inferred"
+
+
+class DeadlineStatus(StrEnum):
+    OPEN = "open"
+    DISMISSED = "dismissed"
+    CONFIRMED = "confirmed"  # an inferred deadline the user confirmed
+
+
 class AutonomyLevel(StrEnum):
     SUGGEST_ONLY = "suggest_only"
     ASK_BEFORE_ACTING = "ask_before_acting"
@@ -57,6 +89,8 @@ class AutonomyLevel(StrEnum):
 
 
 class IntegrationProvider(StrEnum):
+    # One Google OAuth connection (credentials + scopes) serves Calendar, Classroom and Gmail.
+    GOOGLE = "google"
     GMAIL = "gmail"
     GOOGLE_CALENDAR = "google_calendar"
     GOOGLE_CLASSROOM = "google_classroom"
@@ -110,6 +144,10 @@ class NotificationType(StrEnum):
     AGENT_RESULT = "agent_result"
     APPROVAL_REQUEST = "approval_request"
     APPROVAL_RESULT = "approval_result"
+    ASSIGNMENT = "assignment"
+    EMAIL = "email"
+    DEADLINE = "deadline"
+    CALENDAR_CHANGE = "calendar_change"
 
 
 class NotificationStatus(StrEnum):
