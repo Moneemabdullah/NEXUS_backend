@@ -32,6 +32,7 @@ class CalendarEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("user_id", "source", "external_id"),
         CheckConstraint("ends_at >= starts_at", name="time_order"),
         Index("ix_calendar_events_user_id_starts_at", "user_id", "starts_at"),
+        Index("ix_calendar_events_user_id_nexus_key", "user_id", "nexus_key"),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -76,6 +77,13 @@ class CalendarEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     timezone: Mapped[str | None] = mapped_column(String(64))
     recurring_event_id: Mapped[str | None] = mapped_column(String(255))
     external_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # --- Phase 6: controlled Calendar writes ----------------------------------------------
+    # Google's etag, sent as If-Match on update/delete.
+    etag: Mapped[str | None] = mapped_column(String(64))
+    # True when the user organizes the event (only those may be changed by NEXUS).
+    organizer_self: Mapped[bool | None] = mapped_column(Boolean)
+    # extendedProperties.private.nexus_key of events NEXUS created.
+    nexus_key: Mapped[str | None] = mapped_column(String(64))
 
     user: Mapped[User] = relationship(back_populates="calendar_events")
     integration: Mapped[Integration | None] = relationship(back_populates="calendar_events")

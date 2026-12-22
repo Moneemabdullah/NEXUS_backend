@@ -43,5 +43,8 @@ class ApprovalRequest(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
     error_message: Mapped[str | None] = mapped_column(Text)
+    # Phase 6: server-computed preview shown with the approval buttons (local times, before
+    # -> after, conflicts, etag, imported items). Never model-written text.
+    preview: Mapped[dict[str, Any] | None] = mapped_column(JSONType)
 
     user: Mapped[User] = relationship(back_populates="approval_requests")

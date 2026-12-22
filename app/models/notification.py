@@ -30,6 +30,8 @@ class Notification(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UniqueConstraint("user_id", "dedupe_key"),
         Index("ix_notifications_user_id_created_at", "user_id", text("created_at DESC")),
         Index("ix_notifications_status_next_attempt_at", "status", "next_attempt_at"),
+        # Phase 6: resolves a Telegram reply to the notification it answers.
+        Index("ix_notifications_user_id_provider_message_id", "user_id", "provider_message_id"),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
