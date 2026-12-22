@@ -8,7 +8,9 @@ against it as if it were live.
 Current version: `0.1.0` (Phases 1–2 done; Phase 3 AI core and Phase 4 Telegram integration
 implemented and verified; Phase 5 Google Calendar/Classroom/Gmail and Open-Meteo weather
 implemented with mocked tests; the live Google OAuth connection and weather were verified
-locally, live Google data sync is pending. See the README for verification status).
+locally, live Google data sync is pending. Phase 6 planning, tasks, reminders, reports,
+documents and automation endpoints are implemented and tested locally with mocks; scheduled
+automation has not been verified on a deployment yet. See the README for verification status).
 
 ## Base URL
 
@@ -127,6 +129,30 @@ unhandled exceptions — has this shape:
 | `external_not_found` | 404 | The Google item does not exist (e.g. an unknown Gmail message id). |
 | `invalid_location` | 422 | Weather location missing (no `location` and no `WEATHER_DEFAULT_LOCATION`), out of range, too long, or not found by geocoding. |
 | `credential_decryption_failed` | 502 | Stored Google credentials cannot be decrypted with the configured `GOOGLE_TOKEN_ENCRYPTION_KEY` (key lost or rotated out too early). Disconnect and reconnect. |
+| `invalid_schedule_item` | 422 | Phase 6 schedule item refused: bad times (e.g. `end_time` not after `start_time`, both `end_time` and `duration_minutes`, an all-day item with times, a meeting/busy block without an end), unknown time zone, invalid course code, or an empty PATCH. |
+| `fixed_commitment` | 409 | A confirmed exam/class/meeting/work shift may not be changed this way (the agent must use the approval-gated `change_fixed_commitment` tool; the owner API is allowed). |
+| `duplicate_schedule_item` | 409 | A PATCH would make the item identical (same dedupe key) to another active item. |
+| `task_invalid` | 422 | A refused task operation (no title, unknown fields, too many prerequisites or steps, progress on a finished task, ...). The message is safe to show. |
+| `invalid_recurrence` | 422 | Task `recurrence_rule` outside the supported subset (`FREQ=DAILY\|WEEKLY`, `INTERVAL` 1–52, `BYDAY` weekly only, `UNTIL=YYYYMMDD` or `COUNT` 1–1000, not both). |
+| `dependency_cycle` | 409 | Adding the task dependency would create a cycle. |
+| `due_date_from_classroom` | 409 | The task's due date comes from Google Classroom and cannot be changed. |
+| `invalid_preferences` | 422 | Planning preferences fail a cross-field rule (`focus_end` after `focus_start`, `max_block_minutes` ≥ `min_block_minutes`) or a non-nullable field was set to null. |
+| `revision_conflict` | 409 | `PUT /planning/preferences` with a stale `revision`; `details.revision` is the current one. |
+| `planning_error` | 422 | Refused planning request (past day regenerated, move into the past, moved block changes duration, a status that cannot be set directly, ...). |
+| `block_conflict` | 422 | A block move overlaps a commitment or another block (`details` lists them), or no free slot was found. |
+| `invalid_block_operation` | 409 | The block is no longer part of the plan (moved/cancelled) or is not movable in its status. |
+| reminder codes | 404 / 409 / 422 | `/reminders` errors carry a specific code: `not_found` (404); `already_dispatched`, `not_scheduled`, `target_inactive`, `duplicate`, `cancelled`, `conflict` (409); `invalid_target`, `occurrence_date_required`, `occurrence_date_mismatch`, `custom_needs_title_and_time`, `recurrence_custom_only`, `invalid_recurrence_rule`, `naive_time`, `reminder_in_past`, `reminder_after_target`, `target_has_no_time`, `no_offsets`, `offset_or_time`, `offset_out_of_range`, `too_many_offsets`, `invalid_kind` (422). |
+| `automation_not_configured` | 503 | Tick only: neither `CRON_SECRET` nor `AUTOMATION_PINGER_SECRET` is set to a valid value (32–256 chars of `A-Z a-z 0-9 _ -`). |
+| `secret_in_query_not_allowed` | 400 | Tick only: a query parameter named `secret`, `token`, `key`, `cron_secret` or `auth` (any case) was sent. Checked before authentication; the value is never read. |
+| `job_running` | 409 | `POST /automation/jobs/{job_type}/run` while that job holds a lease. |
+
+`rate_limited` (429) is also returned by the tick when more than
+`AUTOMATION_MAX_TICKS_PER_MINUTE` ticks started in the last minute.
+
+The Calendar write tools (agent only, never an HTTP route) report Google write failures in
+the tool result with codes `external_conflict` / `duplicate_event` (409),
+`event_changed` (412: the event was edited in Google after the approval) and
+`external_gone` (410: already deleted).
 
 The `llm_*`, `rate_limited` and `agent_timeout` errors on a chat turn also carry
 `details.conversation_id` (see "Failed turns").
@@ -226,9 +252,14 @@ redirect from Google, and the user is identified only by the single-use, hashed 
 `state` created by the authenticated `POST /integrations/google/authorize` call (see
 "Google integration" below).
 
-### Planned (later phases)
+### Automation tick
 
-- **Scheduled jobs (cron, Phase 8):** require the `CRON_SECRET` shared secret.
+`GET|POST /api/v1/automation/tick` does **not** use the owner bearer secret
+(`API_AUTH_SECRET` is never accepted there). It is authenticated by
+`Authorization: Bearer <CRON_SECRET>` (sent automatically by Vercel Schedules and Vercel
+Cron) or `Authorization: Bearer <AUTOMATION_PINGER_SECRET>` (an optional external pinger).
+See "Automation" below and [automation.md](automation.md). The other `/automation/*`
+endpoints use normal owner authentication.
 
 ## Implemented endpoints
 
@@ -532,6 +563,35 @@ Lifecycle: `pending` → `approved` → `executed` | `failed`; or `pending` → 
 | `resolved_at` | datetime \| null | |
 | `result` | object \| null | Tool result (sanitized) when `executed`. |
 | `error_message` | string \| null | Why it `failed`. |
+| `preview` | object \| null | Phase 6: server-computed summary of what approving will do (see below). `null` for tools without a preview hook. |
+
+### Approval `preview`
+
+`preview` is an **open object** computed by the server (never written by the model) when
+the approval is created, from the tool's `approval_preview` hook. It is stored JSON-safe:
+datetimes as ISO strings, secret-looking values replaced by `[REDACTED]`, strings cut at
+1000 chars and lists at 100 items. If the hook fails (e.g. Google not connected, the
+`calendar_write` capability missing), no approval is created and the tool call returns
+the error instead. Titles, rooms and locations inside it are user, Google or document
+data: **escape them when rendering**. Branch on `preview.action`; new keys may be added.
+
+Only five tools have a preview today. Any other tool that needs approval (for example a
+write requested after the turn read untrusted content) has `preview: null`.
+
+| `action` (tool) | Keys |
+| --- | --- |
+| `create_calendar_event` | `action`, `calendar` (`"primary"`), `title`, the time keys below, `location`, `reminders` (`"calendar default"`, `"none"` or `"10 min before, ..."`), `notifications` (`"no invitations or emails are sent"`), `conflicts`, `conflict_count`, `conflicts_checked`. |
+| `update_calendar_event` | `action`, `calendar` (`"primary"` or null), `event_id`, `title` (current), `before` and `after` (each an object of the time keys below), `changes` (subset of `title`, `time`, `location`, `description`, `reminders`), `etag` (the event version the change will be applied against), `notifications`; only when changed: `new_title`, `new_location`, `reminders`; only when the time changes: `conflicts`, `conflict_count`, `conflicts_checked`. |
+| `delete_calendar_event` | `action`, `calendar`, `event_id`, `title`, the time keys below, `etag`, `notifications` (`"no cancellation emails are sent"`). |
+| `change_fixed_commitment` | `action`, `item_id`, `kind` (schedule item kind), `title`, `timezone`, `before` and `after` (each `{date, weekday, start, end, all_day, status, location}`; `start`/`end` are local `HH:MM` or null), `conflicts` (≤ 10), `conflict_count`, `conflicts_checked` (false unless the new state is timed and tentative/confirmed), `linked_google_event` (bool: the item is linked to a Google event, which this change does not edit). |
+| `import_document_items` | `action`, `import_id`, `revision`, `timezone`, `count`, `items` (≤ 25 of `{position, type, title, course_code, when, location, change}` where `change` is `"new"` or `"update existing"`), `more` (items beyond 25), `not_imported` (`[{position, status, flags}]`), `add_to_google`, `calendar` (`"primary"` or null), `term_start`, `term_end`, `notifications`, `untrusted` (`"titles and rooms come from the uploaded document"`). |
+
+Calendar time keys: timed events give `when` (e.g. `"Mon 28 Dec 2026 10:00-11:00 (Asia/Dhaka)"`),
+`all_day: false`, `start_local`, `end_local` (ISO with offset), `timezone`,
+`duration_minutes`; all-day events give `when`, `all_day: true`, `start_date`, `end_date`
+(inclusive), `timezone`. Each Calendar conflict entry is `{kind, title, when}` (at most 5
+listed; `conflict_count` is the total); `conflicts_checked: false` means the check was not
+done (all-day events) or failed, not that there are none.
 
 ### `GET /api/v1/approvals`
 
@@ -772,7 +832,8 @@ or `unknown`); a failed delivery is still `201`, check `status`. No linked accou
 
 ## Google integration
 
-One read-only OAuth connection to Google serves Calendar, Classroom and Gmail. Setup,
+One OAuth connection to Google serves Calendar, Classroom and Gmail (read-only), plus the
+optional Phase 6 `calendar_write` capability. Setup,
 scopes, the Cloud Console walkthrough and troubleshooting are in
 [integrations/google.md](integrations/google.md). Every endpoint below except `/callback`
 requires normal authentication and answers `Cache-Control: no-store`. No response ever
@@ -786,8 +847,26 @@ Starts the OAuth flow. Body optional (unknown fields rejected):
 {"services": ["calendar", "classroom", "gmail"]}
 ```
 
-`services`: 1–3 of `calendar`, `classroom`, `gmail`; omitted means all. Response
-`201 Created`:
+`services`: 1–3 of `calendar`, `classroom`, `gmail`; omitted means all.
+
+Phase 6 adds an optional `capabilities` list (exactly one value today):
+
+```json
+{"capabilities": ["calendar_write"]}
+```
+
+`calendar_write` additionally requests the scope
+`https://www.googleapis.com/auth/calendar.events.owned` (create, change and delete events on
+calendars the user owns). It is requested only when asked for. Because NEXUS sends
+`include_granted_scopes=false`, a user with a stored connection is asked for the union of
+what is already granted (services and capabilities) and what is requested, so adding
+`calendar_write` never drops read access and reconnecting without it keeps an already
+granted capability. Every Calendar change still needs the owner's approval. If the user
+unticks the scope on Google's consent screen, `GET /status` shows it under
+`missing_capabilities`, and the write tools fail with `insufficient_scope`. Unknown
+capability → `422 validation_error`.
+
+Response `201 Created`:
 
 ```json
 {
@@ -836,6 +915,8 @@ Response `200 OK`:
 | `status` | string | `not_connected`, `connected`, `error` (see `last_error`). |
 | `account_label` | string \| null | The Google account email. |
 | `granted_services`, `missing_services` | list of `calendar` \| `classroom` \| `gmail` | A service is granted only when all its scopes were granted. |
+| `capabilities` | object | Phase 6: `{"calendar_write": bool}`, one key per optional capability; true when all its scopes were granted. |
+| `missing_capabilities` | list of strings | Phase 6: capabilities not granted, e.g. `["calendar_write"]`. |
 | `scopes` | list of strings | Granted scopes. |
 | `token_expires_at` | datetime \| null | Access-token expiry (refreshed automatically). |
 | `last_synced_at` | datetime \| null | Last sync where at least one service succeeded. |
@@ -888,6 +969,7 @@ Response `200 OK` (`SyncReport`):
 | `started_at`, `finished_at` | datetime | |
 | `results` | list of `SyncResult` | One per resource (one per calendar, `classroom`, `gmail`). |
 | `notifications_sent` | integer | |
+| `new_deadline_ids` | list of uuid | Phase 6: ids of the `extracted_deadlines` rows created by this run's deadline refresh (Phase 6 monitoring observes them). Empty when none. |
 
 `SyncResult`: `source` (`google_calendar` \| `google_classroom` \| `gmail`), `resource`
 (e.g. `calendar:primary`), `outcome` (`succeeded`, `partial`, `failed`, `skipped`),
@@ -1139,6 +1221,658 @@ Body: `{"status": "dismissed"}` (`open`, `confirmed` or `dismissed`). Response: 
 Response: a list of `{source, freshness, last_success_at, error_code}` for
 `google_calendar`, `google_classroom`, `gmail` and `open_meteo`.
 
+## Phase 6 conventions
+
+Every Phase 6 route below requires normal owner authentication (except the automation
+tick), is scoped to the authenticated user (another user's id answers `404 not_found`) and
+answers `Cache-Control: no-store`. Request bodies reject unknown fields
+(`422 validation_error`). Dates (`YYYY-MM-DD`) and `*_local` / `HH:MM` fields are in the
+user's timezone (`UserProfile.timezone`, else `DEFAULT_TIMEZONE`, e.g. `Asia/Dhaka`); `*_at`
+fields are UTC instants. Titles, labels, rooms and locations may come from Google or from an
+uploaded document: render them as untrusted text (escaped).
+
+Creates are idempotent where noted: the same request again answers `200 OK` with
+`duplicate: true` instead of `201 Created`.
+
+## Schedule
+
+Fixed commitments and other dated items (exams, meetings, classes, busy blocks, events,
+work shifts), the merged agenda, and class routines. The owner may change fixed
+commitments here directly; the agent needs an approval (`change_fixed_commitment`).
+
+Schedule item kinds: `exam`, `meeting`, `class`, `busy`, `event`, `work_shift`, `other`.
+Statuses: `tentative`, `confirmed`, `done`, `cancelled`.
+
+**ScheduleItem**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid | |
+| `kind` | string | See above. |
+| `title` | string | For an exam without a title but with a course code, `"<CODE> exam"`. |
+| `course_code`, `course_name` | string \| null | Course codes are normalized to upper case. |
+| `starts_at`, `ends_at` | datetime, datetime \| null | UTC. Without a known time, `starts_at` is local midnight and `time_known` is false. |
+| `all_day`, `time_known` | boolean | |
+| `timezone` | string | IANA zone the item was entered in. |
+| `location`, `notes` | string \| null | |
+| `status` | string | |
+| `source` | string | `manual` for API-created items; others from documents, chat or Google. |
+| `verification` | string | `user_stated`, `extracted` (from a document; never confirmed until the user confirms) or `user_confirmed`. |
+| `confidence` | number | 0–1. |
+| `fixed_commitment` | boolean | Confirmed exam/class/meeting/work shift: never moved automatically. |
+| `source_import_id`, `calendar_event_id` | uuid \| null | Originating document import; linked Google event. |
+| `created_at`, `updated_at` | datetime | |
+
+### `GET /api/v1/schedule/agenda`
+
+The merged agenda over local dates: schedule items, synced calendar events and class-slot
+occurrences. Query: `start` (required date), `end` (inclusive, default `start`, at most 31
+days in total), `kinds` (repeatable; any of the schedule item kinds). `end` before `start`,
+a longer span or an unknown kind → `422 validation_error`. Response `200 OK`:
+
+```json
+{"start": "2026-12-28", "end": "2026-12-28", "timezone": "Asia/Dhaka", "count": 1, "items": [
+  {"id": "…", "source": "schedule_item", "kind": "exam", "title": "CSE 4101 exam",
+   "starts_at": "2026-12-28T04:00:00Z", "ends_at": "2026-12-28T06:00:00Z",
+   "date": "2026-12-28", "weekday": "Monday", "start_local": "10:00", "end_local": "12:00",
+   "all_day": false, "time_known": true, "timezone": "Asia/Dhaka", "status": "confirmed",
+   "location": null, "course_code": "CSE 4101", "fixed": true, "untrusted": false,
+   "verification": "user_stated", "occurrence_date": null}
+]}
+```
+
+`source` is `schedule_item`, `calendar_event` or `class_slot`. `untrusted: true` marks titles
+from Google Calendar or a document. `occurrence_date` is set for class-slot occurrences.
+
+### `GET /api/v1/schedule/items`
+
+Query: `limit`, `offset`, `kind` (repeatable), `status` (repeatable), `start` / `end`
+(local dates, inclusive), `q` (text search, ≤ 100 chars). Response: `Page[ScheduleItem]`.
+
+### `POST /api/v1/schedule/items`
+
+```json
+{"kind": "exam", "title": "Data Mining exam", "course_code": "CSE 4101",
+ "date": "2026-12-28", "start_time": "10:00", "end_time": "12:00"}
+```
+
+| Field | Notes |
+| --- | --- |
+| `kind` | Required. |
+| `date` | Required local date. |
+| `title` | ≤ 300; optional for an exam with a `course_code`, otherwise required (`422 invalid_schedule_item`). |
+| `start_time`, `end_time` | Local `HH:MM`. `end_time` must be after `start_time` on the same day. |
+| `duration_minutes` | 1–1440, instead of `end_time` (use it for spans past midnight). |
+| `all_day` | Default false; no times allowed with it. |
+| `timezone` | IANA name; default the user's. |
+| `course_code` (≤ 32), `course_name` (≤ 200), `location` (≤ 300), `notes` (≤ 2000) | Optional. |
+| `status` | `tentative` or `confirmed` (default). |
+
+`meeting` and `busy` items need a start and an end (or duration). Response `201 Created`
+(`200 OK` when the item already existed):
+
+```json
+{"item": {"…": "ScheduleItem"}, "created": true, "duplicate": false, "reactivated": false,
+ "conflicts": [{"kind": "calendar_event", "ref_type": "calendar_event", "ref_id": "…",
+                "title": "Team sync", "starts_at": "…", "ends_at": "…"}],
+ "warnings": []}
+```
+
+Duplicates are found by a dedupe key (kind, course code or title, local date, start time).
+An existing active item is returned unchanged with `duplicate: true`; a cancelled one is
+updated and reactivated (`reactivated: true`, `created: false`, `200`). `conflicts` lists
+overlapping commitments (saved anyway). `warnings` may contain `past_date` and
+`time_missing` (an exam without a time). A new fixed commitment gets the default reminders
+of its kind (see [reminders.md](reminders.md)). Errors: `422 invalid_schedule_item`,
+`422 validation_error`.
+
+### `GET /api/v1/schedule/items/{item_id}`
+
+Response: `ScheduleItem`. Unknown → `404 not_found`.
+
+### `PATCH /api/v1/schedule/items/{item_id}`
+
+Same fields as create, all optional, plus `clear_times` (bool: make the item untimed) and
+`status` (any of the four statuses); `title` must not be empty. Fixed commitments may be
+changed here. Response: `ScheduleItem`. Errors: `404 not_found`,
+`422 invalid_schedule_item` (including an empty patch), `409 duplicate_schedule_item`.
+
+### `GET /api/v1/schedule/routines`
+
+Query: `status` (repeatable: `draft`, `active`, `superseded`, `archived`). Response: a list of
+
+```json
+{"id": "…", "name": "Spring 2027", "status": "active", "term_start": "2027-01-10",
+ "term_end": "2027-05-20", "timezone": "Asia/Dhaka", "source_import_id": "…",
+ "created_at": "…",
+ "slots": [{"id": "…", "weekday": 0, "weekday_name": "Monday", "start_time": "09:00:00",
+            "end_time": "10:30:00", "course_code": "CSE 4101", "course_name": "Data Mining",
+            "section": "A", "room": "301", "slot_type": "lecture"}]}
+```
+
+`weekday` 0 = Monday. `slot_type`: `lecture`, `lab`, `tutorial`, `other`. Routines are
+created only by approved document imports.
+
+## Tasks
+
+**Task**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid | |
+| `title`, `description` | string, string \| null | |
+| `status` | string | `todo`, `in_progress`, `blocked`, `done`, `cancelled`. |
+| `priority` | string | `low`, `medium`, `high`, `urgent`. |
+| `kind` | string | `task`, `assignment`, `exam_prep`, `preparation`, `personal`, `work`. |
+| `category` | string \| null | `study`, `work`, `personal`, `health`, `errand`, `outdoor`, `other`. |
+| `source` | string | `manual` for API-created tasks. |
+| `due_at`, `original_due_at` | datetime \| null | `original_due_at` keeps the first due date when it changes. |
+| `overdue` | boolean | Unfinished and past due. |
+| `not_before` | datetime \| null | The planner does not schedule it earlier. |
+| `estimated_minutes` | integer \| null | |
+| `progress_percent`, `spent_minutes` | integer | |
+| `remaining_minutes` | integer | Estimate minus spent, capped by progress; without an estimate the default for the kind (planning preferences), flagged by `estimate_assumed`. 0 when finished. |
+| `estimate_assumed` | boolean | |
+| `project_id`, `parent_task_id`, `schedule_item_id`, `external_record_id` | uuid \| null | Links (subtask parent, exam, Classroom coursework). |
+| `is_template`, `recurrence_rule`, `recurrence_parent_id`, `occurrence_date` | | A repeating task is a template (`is_template: true`) with generated occurrences. |
+| `reschedule_count` | integer | How often unfinished work was carried over. |
+| `completed_at`, `created_at`, `updated_at` | datetime | |
+
+### `POST /api/v1/tasks`
+
+```json
+{"title": "Prepare for Data Mining exam", "kind": "exam_prep", "priority": "high",
+ "due_at": "2026-12-28T04:00:00Z", "estimated_minutes": 360}
+```
+
+| Field | Notes |
+| --- | --- |
+| `title` | Required, 1–300. |
+| `description` | ≤ 5000. |
+| `kind`, `category`, `priority` | Defaults `task`, null, `medium`. |
+| `due_at`, `not_before` | Datetimes **with** an offset. |
+| `estimated_minutes` | 1–1440. |
+| `project_id`, `parent_task_id`, `schedule_item_id`, `external_record_id` | Optional links. |
+| `recurrence_rule` | ≤ 200: `FREQ=DAILY\|WEEKLY`, `INTERVAL` (1–52), `BYDAY` (weekly only), `UNTIL=YYYYMMDD` (inclusive, local) or `COUNT` (1–1000), not both. |
+| `depends_on` | Up to 5 prerequisite task ids. |
+
+Response `201 Created`: `Task` plus `duplicate: false`. The same kind, normalized title,
+local due date and link again → `200 OK` with the existing task and `duplicate: true` (a
+finished task with that key does not count). Errors: `422 task_invalid`,
+`422 invalid_recurrence`, `409 dependency_cycle`, `404 not_found` (unknown linked id).
+
+### `GET /api/v1/tasks`
+
+Query: `limit`, `offset`, `status`, `kind`, `category`, `pending` (only unfinished; default
+false). Soonest due first. Response: `Page[Task]`.
+
+### `GET /api/v1/tasks/upcoming`
+
+Query: `days` 1–30 (7). Unfinished tasks due within that many days (≤ 100). Response:
+`{"items": [Task], "count": n, "source_status": null}`.
+
+### `GET /api/v1/tasks/overdue`
+
+Unfinished tasks past due (≤ 100). Same response shape as `/upcoming`.
+
+### `POST /api/v1/tasks/reschedule-unfinished`
+
+Carries a day's unfinished plan blocks over. Body optional:
+`{"from_date": "2026-12-23", "to": "tomorrow"}` (`from_date` default today; `to`:
+`tomorrow` or `next_free`). The blocks are marked `moved`, each carried task's
+`reschedule_count` grows by one and the plan is regenerated from tomorrow (or from today
+for `next_free`) over the planning horizon. **Due dates never change.** Response `200 OK`
+(not a typed schema; a JSON dump of the service result):
+
+```json
+{"from_date": "2026-12-23", "carried_block_ids": ["…"], "task_ids": ["…"],
+ "plan": {"plan_ids": ["…"], "changed": true, "moved_block_ids": [],
+          "result": {"days": [], "blocks": [], "loads": [], "unscheduled": [],
+                     "warnings": [], "requires_confirmation": [], "inputs_hash": "…"}}}
+```
+
+`plan` is `null` when nothing was carried. Prefer reading the regenerated days with
+`GET /planning/plans`.
+
+### `GET /api/v1/tasks/{task_id}`
+
+Response: `Task` plus `depends_on` (list of prerequisite ids) and `subtasks` (list of
+`Task`).
+
+### `PATCH /api/v1/tasks/{task_id}`
+
+Only the fields present change; `null` clears `description`, `due_at`,
+`estimated_minutes`, `category` and `not_before`. Fields: `title`, `description`, `kind`,
+`category`, `priority`, `status`, `due_at`, `estimated_minutes`, `not_before`. Setting
+`status` to `done` or `cancelled` also cancels the task's scheduled reminders; `done` also
+sets progress to 100 and marks today's open plan blocks of the task done. Reopening clears
+`completed_at`. Response: `Task`. Errors:
+`404 not_found`, `422 task_invalid`, `409 due_date_from_classroom`.
+
+### `POST /api/v1/tasks/{task_id}/complete`
+
+No body. Same as `PATCH {"status": "done"}`. Response: `Task`.
+
+### `POST /api/v1/tasks/{task_id}/progress`
+
+```json
+{"progress_percent": 50, "spent_minutes_delta": 90}
+```
+
+At least one field: `progress_percent` 0–100, `spent_minutes_delta` −1440–1440. Not for a
+finished task or a repeating series (`422 task_invalid`). Response: `Task`.
+
+### `POST /api/v1/tasks/{task_id}/dependencies`
+
+Body: `{"depends_on_task_id": "…"}`. Response `201 Created` (`200 OK` when it already
+existed): `{"task_id", "depends_on_task_id", "created"}`. Errors: `409 dependency_cycle`,
+`422 task_invalid` (self, a repeating series, more than 5 prerequisites), `404 not_found`.
+
+### `DELETE /api/v1/tasks/{task_id}/dependencies/{depends_on_task_id}`
+
+Response `204 No Content`. No such dependency → `404 not_found`.
+
+### `POST /api/v1/tasks/{task_id}/breakdown`
+
+```json
+{"steps": [{"title": "Revise chapters 1-3", "estimated_minutes": 120},
+           {"title": "Past papers", "estimated_minutes": 90}],
+ "sequential": true}
+```
+
+1–12 steps (title 1–200, optional estimate 1–1440). `sequential` (default true) makes each
+step depend on the previous one. Response `201 Created`: the list of new subtasks
+(`Task`). Not for a finished task or a repeating series (`422 task_invalid`).
+
+## Planning
+
+The deterministic planning engine (see [planning.md](planning.md)). Plan dates are local.
+
+**DailyPlan**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `date`, `timezone` | | |
+| `exists` | boolean | False when no plan was generated for that day (the rest is empty). |
+| `status` | string \| null | `draft`, `active`, `completed`. |
+| `revision` | integer | 0 when no plan exists. |
+| `generated_at` | datetime \| null | |
+| `needs_regeneration` | boolean | Something changed since it was generated (dirty). |
+| `capacity_minutes`, `planned_minutes` | integer \| null | |
+| `overload_minutes` | integer | Demand that did not fit. |
+| `capacity_override_minutes` | integer \| null | |
+| `blocks` | list of `Block` | |
+| `commitments` | list | Busy time the plan works around: `{kind, starts_at, ends_at, start_local, end_local, ref_type, ref_id, label}`. `label` is untrusted text. |
+| `warnings` | list of `{code, date, task_id, detail}` | e.g. `overloaded`, `deadline_risk`, `pinned_conflict`, `too_many_tasks`, `blocked`. |
+| `unscheduled` | list of `{task_id, task_title, minutes, reason}` | |
+
+**Block**: `id`, `plan_date`, `kind` (`task` \| `break`), `status` (`proposed`,
+`confirmed`, `in_progress`, `done`, `partial`, `skipped`, `moved`, `cancelled`), `source`
+(`engine`, `user`, `agent`), `task_id`, `task_title`, `starts_at`, `ends_at`,
+`start_local`, `end_local` (`HH:MM`), `planned_minutes`, `position`, `pinned`,
+`reason_codes` (list), `explanation`, `moved_from_starts_at`, `move_count`,
+`actual_minutes`, `completed_at`.
+
+**DayLoad**: `date`, `free_minutes`, `capacity_minutes`, `fixed_minutes`,
+`planned_minutes`, `demand_due_minutes`, `overload_minutes`.
+
+### `GET /api/v1/planning/preferences`
+
+The effective preferences (stored, or the code defaults with `stored: false` and
+`revision: 0`), plus `timezone`. Fields: `focus_start`, `focus_end`, `weekday_overrides`,
+`wake_time`, `sleep_time`, `breaks`, `personal_time`, `buffer_minutes`, `break_minutes`,
+`max_continuous_focus_minutes`, `min_block_minutes`, `max_block_minutes`,
+`max_focus_minutes_per_day`, `max_task_minutes_per_day`, `max_utilization_percent`,
+`planning_horizon_days`, `default_task_minutes`, `exam_prep_default_minutes`,
+`exam_prep_lead_days`, `exam_prep_exclude_exam_day`, `morning_briefing_enabled`,
+`morning_briefing_time`, `evening_checkin_enabled`, `evening_checkin_time`,
+`checkin_only_when_items`, `daily_report_time`, `daily_report_telegram`,
+`monitoring_enabled`, `monitoring_min_importance`, `quiet_hours_start`,
+`quiet_hours_end`, `max_proactive_per_day`, `auto_track_classroom_assignments`.
+Meanings and defaults: [planning.md](planning.md).
+
+### `PUT /api/v1/planning/preferences`
+
+Partial update despite the verb: only the fields given change. `revision` (the one last
+read) is required.
+
+```json
+{"revision": 0, "focus_start": "09:00", "focus_end": "21:00", "buffer_minutes": 10,
+ "weekday_overrides": {"4": null, "5": {"start": "10:00", "end": "18:00"}},
+ "breaks": [{"start": "13:00", "end": "14:00"}]}
+```
+
+Ranges: `buffer_minutes` 0–60, `break_minutes` 5–60, `max_continuous_focus_minutes`
+30–240, `min_block_minutes` 15–120, `max_block_minutes` 15–240,
+`max_focus_minutes_per_day` 60–720, `max_task_minutes_per_day` 15–720,
+`max_utilization_percent` 30–100, `planning_horizon_days` 1–14, `default_task_minutes`
+5–720, `exam_prep_default_minutes` 15–6000, `exam_prep_lead_days` 1–21,
+`max_proactive_per_day` 0–50; at most 10 `breaks` / `personal_time` windows.
+`weekday_overrides` keys are `"0"`–`"6"` (0 = Monday); `null` means no planning that day.
+Times are local wall times without an offset. `monitoring_min_importance`: `low`,
+`normal`, `high`, `critical`. Plans from today on are marked for regeneration. Response:
+the new preferences. Errors: `409 revision_conflict` (`details.revision`),
+`422 invalid_preferences`, `422 validation_error`.
+
+### `POST /api/v1/planning/plans/generate`
+
+Body optional: `{"start_date": "2026-12-23", "days": 1, "force_reshuffle": false}`
+(`start_date` default today, `days` 1–14). Deterministic: identical inputs give the same
+plan and write nothing (`changed: false`). Blocks only move when something changed, unless
+`force_reshuffle`. Past days are never regenerated. Response `200 OK`:
+
+```json
+{"changed": true, "days": [DailyPlan], "warnings": [...], "unscheduled": [...],
+ "requires_confirmation": [{"code": "extend_due", "date": null, "task_id": "…",
+                            "detail": {"minutes": 120}}]}
+```
+
+`requires_confirmation` holds suggestions the user must confirm: `extend_due`,
+`unpin_block`, `drop_low_priority`.
+
+### `GET /api/v1/planning/plans`
+
+Query: `start_date` (default today), `days` 1–14 (7). Response:
+`{"days": [DailyPlan], "workload": [DayLoad]}`. `workload` covers only today onwards.
+
+### `GET /api/v1/planning/plans/{plan_date}`
+
+Response: `DailyPlan` (`exists: false` when none was generated).
+
+### `POST /api/v1/planning/plans/{plan_date}/regenerate`
+
+Body optional: `{"force_reshuffle": false}`. Response: `DailyPlan`. A past day →
+`422 planning_error`.
+
+### `PATCH /api/v1/planning/blocks/{block_id}`
+
+```json
+{"status": "done", "actual_minutes": 50}
+```
+
+Fields (all optional): `status` (a block status that may be set directly; `moved` /
+`cancelled` are refused with `422 planning_error`), `pinned`, `starts_at` + `ends_at`
+(both or neither, with offsets, same duration as now: moves the block and pins it),
+`actual_minutes` 0–1440 (for `done` / `partial`; defaults to the planned minutes).
+Response: `Block`. Errors: `404 not_found`, `422 planning_error` (duration changed, a move
+into the past), `422 block_conflict` (overlaps a commitment or another block; `details`
+lists them), `409 invalid_block_operation` (the block is no longer part of the plan, or
+not movable in its status).
+
+### `GET /api/v1/planning/blocks/{block_id}/explanation`
+
+Why a block is where it is: `{"block_id": "…", "reasons": [{"code": "...", "text": "..."}]}`.
+Deterministic text built from the block's reason codes. Unknown → `404 not_found`.
+
+### `GET /api/v1/planning/workload`
+
+Query: `start_date` (default today; earlier dates are clamped to today), `days` 1–14 (7).
+Response: a list of `DayLoad`.
+
+## Reminders
+
+See [reminders.md](reminders.md) for defaults, timing and delivery.
+
+**Reminder**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | uuid | |
+| `target_type` | string | `task`, `schedule_item`, `class_slot`, `calendar_event`, `custom`. |
+| `target_id` | uuid \| null | Null only for `custom`. |
+| `occurrence_date` | date \| null | For `class_slot`: which class meeting. |
+| `kind` | string | `exam`, `assignment`, `class`, `meeting`, `task`, `preparation`, `event`, `work_shift`, `recurring`, `custom`. |
+| `title` | string \| null | |
+| `offset_minutes` | integer \| null | Minutes before the target's anchor time; null for an absolute time. |
+| `anchor` | string | What the offset counts back from: `start` or `due`. |
+| `remind_at`, `remind_at_local` | datetime, string | |
+| `timezone` | string | |
+| `target_at` | datetime \| null | The target's time. |
+| `recurrence_rule` | string \| null | Custom reminders only. |
+| `origin` | string | `default`, `user`, `agent`. |
+| `channel` | string | `telegram` or `google_popup`. |
+| `status` | string | `scheduled`, `queued`, `sent`, `failed`, `unknown`, `cancelled`, `expired`, `skipped`. |
+| `delivery_status` | string | `scheduled`, `queued_for_telegram`, `sent_to_telegram` (**Telegram accepted it, not that it was read**), `failed`, `delivery_unknown`, `cancelled`, `expired`, `skipped`. |
+| `notification_id`, `notification_status` | | The Telegram notification once dispatched. |
+| `sent_at`, `cancelled_at` | datetime \| null | |
+| `last_error` | string \| null | |
+| `delivery` | string | How it will actually be delivered: `telegram_scheduled`, `automation_not_configured` (saved, but nothing will send it on time), `in_app_only` (Telegram not linked), `google_popup`. |
+| `expected_delay_minutes` | integer \| null | p90 gap between automation ticks over the last 24 h (null below 3 ticks). |
+| `duplicate` | boolean | Create only. |
+| `created_at`, `updated_at` | datetime | |
+
+### `POST /api/v1/reminders`
+
+```json
+{"target_type": "schedule_item", "target_id": "…", "offset_minutes": 4320}
+```
+
+| Field | Notes |
+| --- | --- |
+| `target_type` | Required. |
+| `target_id` | Required unless `custom`; must be absent for `custom`. |
+| `occurrence_date` | Required for `class_slot` (must be a day that class meets). |
+| `kind` | Default: inferred from the target. |
+| `offset_minutes` / `remind_at` | Exactly one. `offset_minutes` 0–40320 (28 days) before the target; `remind_at` an absolute time with an offset, in the future (and before the start, for start-anchored targets). |
+| `title` | 1–200; required for `custom`. |
+| `recurrence_rule` | Custom only: `FREQ=DAILY\|WEEKLY`, `INTERVAL` (1–30), `BYDAY`, `UNTIL=YYYYMMDD`. `COUNT` is refused. |
+
+Response `201 Created`: `Reminder`; `200 OK` with `duplicate: true` when the same
+reminder already exists. Errors: `404 not_found` (target), `409 target_inactive`, `422`
+with `invalid_target`, `occurrence_date_required`, `occurrence_date_mismatch`,
+`custom_needs_title_and_time`, `recurrence_custom_only`, `invalid_recurrence_rule`,
+`reminder_in_past`, `reminder_after_target`, `target_has_no_time`, `offset_out_of_range`.
+
+### `GET /api/v1/reminders`
+
+Query: `limit`, `offset`, `status`, `from` / `to` (date = local midnight, naive datetime =
+local wall time, or a datetime with offset; `remind_at` in `[from, to)`), `target_id`.
+Ordered by time. Response: `Page[Reminder]`.
+
+### `GET /api/v1/reminders/preferences`
+
+A list with one entry per reminder kind (stored values, or the code defaults):
+`{"kind", "offsets_minutes", "enabled", "day_offset_time", "is_default", "auto_created"}`.
+`is_default` is true when no stored preference exists; `auto_created` says whether
+reminders of that kind are created automatically for new items.
+
+### `PUT /api/v1/reminders/preferences/{kind}`
+
+```json
+{"offsets_minutes": [4320, 1440, 60], "enabled": true, "day_offset_time": "20:00"}
+```
+
+Up to 5 offsets, each 0–40320. Existing reminders are unchanged. Response: the
+preference. Errors: `422 invalid_kind` (`custom`), `422 offset_out_of_range` /
+`too_many_offsets`, `409 conflict` (changed concurrently; retry).
+
+### `GET /api/v1/reminders/{reminder_id}`
+
+Response: `Reminder`. Unknown → `404 not_found`.
+
+### `PATCH /api/v1/reminders/{reminder_id}`
+
+Moves a scheduled reminder. Body: exactly one of `offset_minutes` (0–40320) or
+`remind_at`. Response: `Reminder`. Errors: `409 not_scheduled` (already dispatched,
+cancelled, ...), `409 duplicate` (another reminder already at that time),
+`422 reminder_in_past`, `422 target_has_no_time`, `404 not_found`.
+
+### `POST /api/v1/reminders/{reminder_id}/cancel`
+
+No body. Cancels a scheduled reminder; idempotent for `cancelled`, `expired` and `skipped`
+ones. Response: `Reminder`. A reminder already handed to Telegram (`queued`, `sent`,
+`failed`, `unknown`) → `409 already_dispatched`: **a sent reminder cannot be recalled.**
+
+## Reports
+
+Deterministic daily reports, one per local day.
+
+**DailyReport**: `id`, `report_date`, `status` (`draft` while the day is running, `final`
+once generated after the local day ended; a final report never returns to draft),
+`timezone`, `generated_at`, `revision` (grows when the content changed), `plan_id`,
+`planned_minutes`, `completed_minutes`, `planned_count`, `completed_count`,
+`partial_count`, `incomplete_count`, `summary`, `notification_id` (set when the
+`daily_report` job sent it to Telegram), `created_at`, `updated_at`, and `content`:
+
+```json
+{"planned": [{"ref_kind": "plan_block", "id": "…", "title": "…", "minutes": 50}],
+ "completed": [], "partial": [], "incomplete": [],
+ "minutes_by_category": {"study": 100},
+ "upcoming_deadlines": [{"ref_kind": "task", "id": "…", "title": "…", "due_at": "…",
+                         "verified": true}],
+ "changes": [{"id": "…", "kind": "new", "importance": "high"}],
+ "recommendations": ["overloaded_tomorrow", "carried_over_n"]}
+```
+
+`ref_kind` is `task` or `plan_block` for items, `task`, `deadline` or `schedule_item` for
+deadlines. Recommendation codes: `overloaded_tomorrow`, `carried_over_n`,
+`moved_3_times`, `overdue_n`, `no_estimates_n`.
+
+### `GET /api/v1/reports/daily`
+
+Query: `limit`, `offset`. Newest day first. Response: `Page[DailyReport]`.
+
+### `GET /api/v1/reports/daily/{report_date}`
+
+Response: `DailyReport`. Not generated yet → `404 not_found`.
+
+### `POST /api/v1/reports/daily/{report_date}/generate`
+
+No body. Idempotent upsert: unchanged data writes nothing; otherwise `revision` grows.
+Never sends Telegram messages (only the `daily_report` automation job does, when
+`daily_report_telegram` is enabled). Any date is accepted. Response `200 OK`:
+`DailyReport`.
+
+## Documents
+
+Read-only views of documents the owner sent to the Telegram bot (PDFs and photos).
+Importing happens only through the approval-gated agent tool `import_document_items`. The
+file's bytes and text are never stored. All text fields are extracted from the document:
+**untrusted**.
+
+**DocumentImport**: `id`, `conversation_id`, `mime_type`, `file_name`, `size_bytes`,
+`page_count`, `kind_hint` (`exam_routine`, `class_routine`, `assignments`,
+`work_schedule`, `other`), `date_order` (`dmy`, `mdy`, `unknown`), `status`
+(`extracting`, `ready`, `needs_clarification`, `importing`, `imported`,
+`partially_imported`, `failed`, `discarded`, `expired`), `revision`, `extractor`, `model`,
+`error_code`, `item_count`, `ready_count`, `ambiguous_count`, `duplicate_count`,
+`imported_at`, `expires_at`, `created_at`, `updated_at`.
+
+### `GET /api/v1/documents/imports`
+
+Query: `limit`, `offset`. Newest first. Response: `Page[DocumentImport]`.
+
+### `GET /api/v1/documents/imports/{import_id}`
+
+Response: `DocumentImport` plus `items`, each: `id`, `position`, `item_type` (`exam`,
+`class_slot`, `assignment`, `event`, `work_shift`, `other`), `status`
+(`needs_clarification`, `ready`, `duplicate`, `changed`, `skipped`, `imported`, `failed`),
+`title`, `course_code`, `course_name`, `date`, `weekday` (0 = Monday), `start_time`,
+`end_time`, `all_day`, `location`, `section`, `date_text` (the raw date as written),
+`flags` (list of strings), `candidates` (list of objects: alternative readings of an
+ambiguous value), `confidence`, `match_ref`, `result_ref`. Unknown → `404 not_found`.
+
+## Automation
+
+Durable, HTTP-triggered jobs. How ticks, leases, retries and cadences work:
+[automation.md](automation.md); Vercel setup: [integrations/vercel-cron.md](integrations/vercel-cron.md).
+
+Job types: `reminder_dispatch`, `morning_briefing`, `evening_checkin`, `daily_report`,
+`google_sync`, `weather_refresh`, `monitor`, `plan_generation`, `task_maintenance`,
+`housekeeping`. Run statuses: `running`, `succeeded`, `partial`, `skipped`, `failed`,
+`timed_out`, `abandoned`. Triggers: `vercel_schedule`, `vercel_cron`, `pinger`, `manual`,
+`opportunistic`.
+
+### `POST /api/v1/automation/tick` and `GET /api/v1/automation/tick`
+
+Called by Vercel Schedules (POST, every 15 minutes), the daily Vercel Cron safety net
+(GET) and an optional external pinger (POST). Not owner-authenticated:
+
+```
+Authorization: Bearer <CRON_SECRET or AUTOMATION_PINGER_SECRET>
+```
+
+The body is ignored. Authentication runs before anything else, in this order:
+
+1. A query parameter named `secret`, `token`, `key`, `cron_secret` or `auth` →
+   `400 secret_in_query_not_allowed`.
+2. Neither secret configured (32–256 chars of `A-Z a-z 0-9 _ -`) →
+   `503 automation_not_configured`.
+3. Missing, malformed or wrong token → `401 unauthorized`. Both secrets are always
+   compared in constant time.
+
+The trigger is classified as `vercel_schedule` when a valid `ce-id` header is present,
+`vercel_cron` for a `vercel-cron*` user agent without one, else `pinger`.
+
+Responses (`200 OK`, `Cache-Control: no-store`; null fields are omitted):
+
+```json
+{"ok": true, "tick_id": "…", "trigger": "pinger", "jobs_claimed": 2, "jobs_succeeded": 2,
+ "jobs_failed": 0, "jobs_skipped": 0, "budget_exhausted": false,
+ "runs": [{"job_type": "reminder_dispatch", "status": "succeeded", "error_code": null}]}
+```
+
+- `{"ok": true, "disabled": true}` when `AUTOMATION_ENABLED=false`.
+- `{"ok": true, "duplicate": true}` for a repeated Vercel Schedules delivery (same
+  `ce-id`).
+- `429 rate_limited` when more than `AUTOMATION_MAX_TICKS_PER_MINUTE` ticks started in the
+  last minute.
+
+A tick claims and runs due jobs of all users within `AUTOMATION_TICK_BUDGET_SECONDS`
+(default 25 s). `jobs_claimed = jobs_succeeded + jobs_failed + jobs_skipped`; a job released
+because its precondition is unmet (Google not connected, no weather location) counts as
+skipped but has no entry in `runs`. Only users with an active Telegram link, a Google
+integration or stored planning preferences get jobs.
+
+**Job**: `job_type`, `enabled`, `priority`, `next_run_at`, `running` (holds a live lease),
+`last_started_at`, `last_finished_at`, `last_success_at`, `last_status`, `last_error`,
+`consecutive_failures`, `last_completed_key` (e.g. the local date a daily job last
+completed for).
+
+**Run**: `id`, `job_type`, `trigger`, `status`, `scheduled_for`, `run_key`, `attempt`,
+`started_at`, `finished_at`, `items`, `error_code`, `error_summary`, `details` (object).
+
+### `GET /api/v1/automation/status`
+
+Owner auth. Creates this user's job rows if missing (and commits). Response:
+
+```json
+{"health": {"enabled": true, "cron_secret_configured": true,
+            "pinger_secret_configured": false, "configured": true,
+            "last_tick_at": "…", "last_tick_trigger": "vercel_schedule",
+            "ticks_last_24h": 96, "p90_gap_minutes": 16},
+ "jobs": [Job]}
+```
+
+Configuration is reported as booleans only; no secret ever appears. `p90_gap_minutes` is
+null with fewer than 3 ticks in the last 24 h. This is the endpoint to check after
+deploying.
+
+### `GET /api/v1/automation/runs`
+
+Query: `limit`, `offset`, `job_type`, `status`. This user's runs, newest first. Response:
+`Page[Run]`.
+
+### `GET /api/v1/automation/failures`
+
+Response: `{"jobs": [Job + "attempts_exceeded": bool], "recent_runs": [Run]}`: jobs with
+`consecutive_failures > 0` (`attempts_exceeded` once `AUTOMATION_MAX_JOB_ATTEMPTS` is
+reached) and failed, timed-out or abandoned runs of the last 7 days.
+
+### `POST /api/v1/automation/jobs/{job_type}/run`
+
+Runs one job now, synchronously (budget 60 s), with trigger `manual`. Daily jobs run for
+today with force; notification dedupe still applies (e.g. the morning briefing is never
+sent twice for the same day). The job's schedule is not changed. Works even when
+`AUTOMATION_ENABLED=false`. Response: `Run`. Errors: `409 job_running` (leased right now),
+`422 validation_error` (unknown job type).
+
+### `PATCH /api/v1/automation/jobs/{job_type}`
+
+Body: `{"enabled": false}`. Response: `Job`. Jobs tied to a planning preference
+(`morning_briefing`, `evening_checkin`, `monitor`) follow that preference again the next
+time the preferences change.
+
 ## Planned endpoints
 
 None of these exist yet; requests to them return `404 not_found`. Request/response schemas
@@ -1146,13 +1880,8 @@ will be documented here as each phase lands.
 
 | Method | Path | Purpose | Phase | Status |
 | --- | --- | --- | --- | --- |
-| GET | `/api/v1/tasks` | List tasks | 6 | planned |
-| POST | `/api/v1/tasks` | Create a task | 6 | planned |
-| PATCH | `/api/v1/tasks/{task_id}` | Update a task | 6 | planned |
-| GET | `/api/v1/schedule` | Daily plan / schedule | 6 | planned |
-| GET | `/api/v1/dashboard` | Aggregated overview for the admin panel | 6 | planned |
+| GET | `/api/v1/dashboard` | Aggregated overview for the admin panel | TBD | planned |
 | GET | `/api/v1/integrations` | Combined connection status of all integrations (per-provider status exists: `/integrations/telegram/status`, `/integrations/google/status`) | TBD | planned |
-| POST | Cron job endpoints (paths TBD) | HTTP-triggered jobs invoked by Vercel Schedules (incl. retrying queued notifications and periodic Google sync) | 8 | planned |
 
 **Superseded:** `POST /api/v1/assistant/chat` and `POST /api/v1/agent/execute` from the
 original plan will not be built. Chat and tool execution go through the conversation

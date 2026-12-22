@@ -8,7 +8,8 @@ repository.
 
 Stack: Python 3.12+, FastAPI, Pydantic, structlog, HTTPX, SQLAlchemy 2 (async, psycopg 3) +
 Alembic on Neon PostgreSQL, and the official Groq Python SDK (`groq`). Runs on the Vercel Python Runtime — no persistent processes;
-automation will use HTTP-triggered jobs and Vercel Schedules.
+automation uses authenticated HTTP ticks (Vercel Schedules, a daily Vercel Cron and an
+optional external pinger) and durable job records in PostgreSQL.
 
 ## Status
 
@@ -19,15 +20,16 @@ automation will use HTTP-triggered jobs and Vercel Schedules.
 | 3 | Auth, Groq provider, tool registry, permission policy, approvals, activity log, conversations and agent orchestrator | **Implemented and verified** |
 | 4 | Telegram integration & messaging agent (webhook, account linking, commands, approval buttons, notifications) | **Implemented and verified** |
 | 5 | Google integrations (Calendar, Classroom, Gmail; read-only OAuth), Open-Meteo weather, daily context and deadline intelligence | **Implemented** (mocked tests; OAuth, Calendar/Gmail sync and weather verified live locally on 2026-12-22; Classroom coursework not yet exercised live) |
-| 6 | Personal context, tasks, memory | Planned |
+| 6 | Autonomous planning and daily life management: schedule items and class routines, tasks, deterministic planning engine, reminders, durable automation (tick), morning briefing, evening check-in, daily reports, proactive monitoring, document import from Telegram, opt-in Google Calendar writes | **Implemented and tested locally** (mocked externals, SQLite + local PostgreSQL); **not yet deployed**: scheduled automation is unverified in production — see "Phase 6 status" |
 | 7 | GitHub, optional Notion (Open-Meteo weather moved to Phase 5) | Planned |
-| 8 | Scheduled automation and deployment hardening | Planned |
+| 8 | Deployment hardening (scheduled automation moved into Phase 6) | Planned |
 
 Implemented today: `GET /health`, a consistent JSON error envelope, `X-Request-ID`
 propagation, structured JSON logs, env-driven CORS, and OpenAPI docs (disabled in
 production), the Phase 3 AI endpoints, the Phase 4 Telegram and notification endpoints and
-the Phase 5 Google, weather and context endpoints below — see [docs/api.md](docs/api.md) for
-the full contract.
+the Phase 5 Google, weather and context endpoints and the Phase 6 planning, task, reminder,
+report, document and automation endpoints below — see [docs/api.md](docs/api.md) for the
+full contract.
 
 Phase 2 added the database layer only: a lazily created async engine for Neon, a per-request
 session dependency, eight SQLAlchemy models (User, UserProfile, Project, Task, Schedule,
@@ -141,6 +143,101 @@ Phase 5 (Google Workspace integrations + weather) adds:
 - **Schema**: `oauth_states`, `integration_sync_states`, `external_records`,
   `extracted_deadlines`, `weather_cache`, `integrations.settings` and new `calendar_events`
   columns (migration `771c97982c18`).
+
+Phase 6 (autonomous planning and daily life management) adds:
+
+- **Schedule** (`app/scheduling/`): fixed commitments and dated items (exams, classes,
+  meetings, work shifts, busy blocks, events) with dedupe and conflict detection, weekly
+  class routines, a merged agenda over schedule items, synced Calendar events and class
+  meetings, free-slot search and deterministic resolution of relative dates in the user's
+  timezone (default `Asia/Dhaka`). Confirmed exams, classes, meetings and work shifts are
+  *fixed commitments*: never moved automatically, and the agent changes them only through an
+  approval (`change_fixed_commitment`).
+- **Tasks** (`app/tasks/`): idempotent creation (no duplicates on repeated requests),
+  progress, dependencies (cycle-checked), breakdown into subtasks, daily/weekly recurrence,
+  overdue detection and carry-over of unfinished plan work. **Due dates are never changed by
+  the planner or by carry-over.** Completing a task cancels its pending reminders.
+- **Planning engine** (`app/planning/`): a pure, deterministic engine that places task work
+  into free time around every commitment, with breaks, buffers, a daily focus cap and a
+  utilization limit, exam preparation before exams, overload detection and plain-English
+  explanations. Identical inputs write nothing (stable inputs hash). AI only suggests
+  priorities and explains; it never decides where blocks go. See [docs/planning.md](docs/planning.md).
+- **Reminders** (`app/reminders/`): persistent reminders for tasks, schedule items, class
+  meetings, Calendar events and custom times; sensible defaults per kind (exams: 3 days,
+  1 day and 2 h before), per-kind preferences, idempotent delivery through the existing
+  `NotificationService`, retries, snooze, cancellation and a small recurrence subset. See
+  [docs/reminders.md](docs/reminders.md).
+- **Durable automation** (`app/automation/`): `POST|GET /api/v1/automation/tick`,
+  authenticated with `Authorization: Bearer <CRON_SECRET | AUTOMATION_PINGER_SECRET>`,
+  claims due jobs from PostgreSQL through leases within a 25 s budget. Ten jobs (reminder
+  dispatch, Google sync, monitoring, weather refresh, plan generation, morning briefing,
+  evening check-in, daily report, task maintenance, housekeeping) with retries, backoff,
+  missed-run rules and run history. No in-process scheduler. See
+  [docs/automation.md](docs/automation.md) and
+  [docs/integrations/vercel-cron.md](docs/integrations/vercel-cron.md).
+- **Briefings and reports** (`app/briefings/`): a morning briefing (07:30) and an evening
+  check-in (21:00) in Telegram, built from stored, verified data only (the only AI part is an
+  optional one-line focus note), and a deterministic, persistent daily report.
+- **Proactive monitoring** (`app/monitoring/`): turns sync results into observed changes
+  (new coursework, deadline changes, calendar changes, important email, overdue work,
+  weather) and notifies each change at most once, with quiet hours, a daily cap and a
+  digest for the overflow.
+- **Documents** (`app/documents/`): send a PDF, photo or text file (exam routine, timetable,
+  assignment list) to the Telegram bot; NEXUS extracts the items as untrusted data, asks
+  about unclear dates, and imports them only after you approve.
+- **Google Calendar writes** (opt-in, `app/integrations/google/calendar_write.py`): create,
+  update and delete events on the primary calendar after reconnecting Google with
+  `capabilities: ["calendar_write"]` (scope `calendar.events.owned`). **Every Calendar
+  write needs your approval.**
+- **Telegram**: `/plan`, `/week`, `/reminders` and a deterministic `/briefing`; reminder
+  buttons (snooze, done, cancel), check-in and plan buttons; natural-language replies to
+  NEXUS messages ("not yet, move it to tomorrow") resolved through stored notification
+  references. Same bot, same webhook, same conversation service.
+- **Agent tools**: about forty new tools (scheduling, tasks, planning, reminders, check-in,
+  documents, Calendar writes) that call the same services as the API.
+- **Endpoints** (under `/api/v1`, bearer auth except the tick):
+
+  | Method | Path | Purpose |
+  | --- | --- | --- |
+  | GET | `/schedule/agenda` | Merged agenda for a date range |
+  | GET, POST | `/schedule/items` | List / create schedule items (idempotent) |
+  | GET, PATCH | `/schedule/items/{id}` | Read / change a schedule item |
+  | GET | `/schedule/routines` | Class routines with their weekly slots |
+  | GET, POST | `/tasks` | List / create tasks (idempotent) |
+  | GET | `/tasks/upcoming`, `/tasks/overdue` | Due soon / overdue |
+  | POST | `/tasks/reschedule-unfinished` | Carry unfinished plan work over |
+  | GET, PATCH | `/tasks/{id}` | Read / update a task |
+  | POST | `/tasks/{id}/complete`, `/tasks/{id}/progress`, `/tasks/{id}/breakdown` | Complete, record progress, add subtasks |
+  | POST, DELETE | `/tasks/{id}/dependencies[/{dep_id}]` | Add / remove a dependency |
+  | GET, PUT | `/planning/preferences` | Planning preferences (working hours, quiet hours, briefing times, …) |
+  | POST | `/planning/plans/generate` | Generate plans (1–14 days) |
+  | GET | `/planning/plans`, `/planning/plans/{date}` | Read plans |
+  | POST | `/planning/plans/{date}/regenerate` | Regenerate one day |
+  | PATCH | `/planning/blocks/{id}` | Move, pin, confirm or finish a block |
+  | GET | `/planning/blocks/{id}/explanation`, `/planning/workload` | Why a block is there; load per day |
+  | GET, POST | `/reminders` | List / create reminders |
+  | GET | `/reminders/preferences` | Per-kind reminder preferences |
+  | PUT | `/reminders/preferences/{kind}` | Change a kind's preferences |
+  | GET, PATCH | `/reminders/{id}` | Read / move a reminder |
+  | POST | `/reminders/{id}/cancel` | Cancel a scheduled reminder |
+  | GET | `/reports/daily`, `/reports/daily/{date}` | Stored daily reports |
+  | POST | `/reports/daily/{date}/generate` | Generate one day's report |
+  | GET | `/documents/imports`, `/documents/imports/{id}` | Document imports (read-only) |
+  | GET, POST | `/automation/tick` | The tick (CRON_SECRET / pinger secret only) |
+  | GET | `/automation/status`, `/automation/runs`, `/automation/failures` | Health, run history, failing jobs |
+  | POST | `/automation/jobs/{job_type}/run` | Run one job now |
+  | PATCH | `/automation/jobs/{job_type}` | Enable or disable a job |
+
+  Changed: `POST /integrations/google/authorize` accepts `capabilities: ["calendar_write"]`;
+  `GET /integrations/google/status` reports `capabilities` and `missing_capabilities`;
+  `POST /integrations/google/sync` returns `new_deadline_ids`; approvals carry a server-built
+  `preview` object.
+- **Schema**: fifteen new tables (`schedule_items`, `class_routines`, `class_slots`,
+  `task_dependencies`, `planning_preferences`, `plan_blocks`, `reminders`,
+  `reminder_preferences`, `automation_ticks`, `automation_jobs`, `automation_runs`,
+  `external_changes`, `daily_reports`, `document_imports`, `document_import_items`) and new
+  columns on `tasks`, `schedules` (daily plans) and `calendar_events` (migration
+  `3c87e5412575`).
 
 ## Local setup
 
@@ -374,13 +471,91 @@ first use. The header is **ignored** in `preview` and `production`, and on any V
 deployment (the `VERCEL` variable is set) whatever `ENVIRONMENT` or `DEV_AUTH_ENABLED` say. A
 bearer token, when present, always takes precedence.
 
+## Phase 6 setup (manual configuration)
+
+Everything below is an **owner action**; nothing in NEXUS or Vercel does it for you.
+
+1. **Apply the Phase 6 migration** (`3c87e5412575`, revises `771c97982c18`) against the Neon
+   **direct** connection, before deploying the Phase 6 code. It is never run automatically:
+
+   ```bash
+   DIRECT_URL='postgresql://<user>:<password>@<direct-host>/<db>?sslmode=require' \
+     uv run alembic upgrade head
+   uv run alembic current        # expect 3c87e5412575 (head)
+   ```
+
+2. **Generate `CRON_SECRET`** and set it in Vercel (Production, Sensitive):
+
+   ```bash
+   python -c "import secrets;print(secrets.token_urlsafe(48))"
+   ```
+
+   NEXUS accepts only 32–256 characters of `A-Z a-z 0-9 _ -`. Vercel itself accepts 16+, so
+   a shorter value passes Vercel but makes every tick answer `503 automation_not_configured`.
+   Vercel sends `Authorization: Bearer $CRON_SECRET` automatically on its schedules and crons.
+   Redeploy after setting or changing it (Vercel sends the value captured at deploy time).
+3. **Optional, recommended: an external pinger** for ~5-minute reminder precision. Set a
+   second, different secret `AUTOMATION_PINGER_SECRET` in Vercel, redeploy, and create a
+   cron-job.org job every 5 minutes: `POST https://nexxusagent.asf.run/api/v1/automation/tick`
+   with header `Authorization: Bearer <AUTOMATION_PINGER_SECRET>`. Never put a secret in the
+   URL (`400 secret_in_query_not_allowed`).
+4. **Google Calendar writes (optional):** reconnect Google with
+   `POST /api/v1/integrations/google/authorize` and body `{"capabilities": ["calendar_write"]}`
+   (adds the `calendar.events.owned` scope; add it to the OAuth consent screen first). Check
+   `GET /api/v1/integrations/google/status` → `capabilities` / `missing_capabilities`.
+5. **Preferences:** set working hours, quiet hours, briefing/check-in/report times and the
+   other planning preferences with `PUT /api/v1/planning/preferences`, and per-kind reminder
+   offsets with `PUT /api/v1/reminders/preferences/{kind}`. A user gets automation jobs only
+   once they have a linked Telegram account, a Google connection or stored planning
+   preferences.
+6. **Verify after deploying:** `GET /api/v1/automation/status` with the owner API key:
+   `health.configured` and `cron_secret_configured` must be `true`; after an hour,
+   `last_tick_at`, `ticks_last_24h` and `p90_gap_minutes` show whether ticks really arrive.
+
+`vercel.json` (now `"framework": "fastapi"`) declares a Vercel Schedule `nexus-tick`
+(`*/15 * * * *`, POST; on Hobby with up to 15 minutes of jitter) and a daily `crons` backstop
+at `30 0 * * *` (fires somewhere in 00:00–00:59 UTC on Hobby). Static schedules and crons are
+active **only on production deployments**. Full guide:
+[docs/integrations/vercel-cron.md](docs/integrations/vercel-cron.md).
+
+Other Phase 6 settings (all optional, defaults in `.env.example`): `AUTOMATION_ENABLED`,
+`AUTOMATION_TICK_BUDGET_SECONDS`, `AUTOMATION_MAX_TICKS_PER_MINUTE`, retry/backoff and
+retention settings, `REMINDER_*`, `MONITOR_MAX_NOTIFICATIONS_PER_RUN`, `BRIEFING_AI_*`,
+`PLANNING_MAX_TASKS`, `DOCUMENT_*`, `GROQ_EXTRACTION_MODEL`, `GROQ_VISION_MODEL`.
+
+### Phase 6 status
+
+**Implemented and tested locally** (pytest with mocked Telegram, Google and Groq; on SQLite
+and on a local PostgreSQL container, including PostgreSQL concurrency tests for claiming,
+leases and reminder dispatch):
+
+- schedule items, class routines, agenda, conflicts and date resolution;
+- tasks (dedupe, progress, dependencies, recurrence, carry-over) and the planning engine;
+- reminders (timing, defaults, dedupe, dispatch, retry, cancel, snooze, recurrence);
+- the tick endpoint: authentication matrix, `ce-id` dedupe, throttling, leases, retries,
+  missed runs, housekeeping and the owner endpoints;
+- morning briefing, evening check-in, daily report and monitoring (rendering, dedupe,
+  quiet hours, cap, digest);
+- document import pipeline and Calendar write tools against fakes;
+- the Telegram commands and buttons; an end-to-end API flow (`tests/test_phase6_e2e.py`).
+
+**Requires deployment verification** (not done; do not rely on it yet):
+
+- that Vercel accepts the `schedules` key, sends `ce-id` on path targets and really ticks
+  every ~15 minutes on Hobby; that the daily cron fires; the pinger setup;
+- reminders, briefings and check-ins actually arriving in Telegram on time in production;
+- the Phase 6 migration on Neon;
+- document extraction with the real Groq text and vision models;
+- Calendar writes and the `calendar.events.owned` re-consent against a real Google account;
+- Neon compute usage with a tick every 15 minutes (see "Known limitations (Phase 6)").
+
 ## Tests and quality checks
 
 ```bash
 uv run pytest
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy app
+uv run mypy app tests
 ```
 
 Tests never use production credentials. Tests whose behaviour SQLite reproduces faithfully
@@ -410,18 +585,30 @@ app/
                    account linking, approval buttons, HTML rendering
   notifications/   notification service (create, deliver, retry) and channel adapters
   integrations/    Phase 5: Google OAuth, credentials, HTTP client, Calendar/Classroom/Gmail
-                   services, sync coordinator, Open-Meteo weather, daily context, deadlines
+                   services, sync coordinator, Open-Meteo weather, daily context, deadlines;
+                   Phase 6: controlled Calendar writes (google/calendar_write.py)
+  domain/          Phase 6 shared contracts (DTOs, JSON shapes) and dedupe keys
+  scheduling/      schedule items, class routines, agenda, conflicts, free slots, dates
+  tasks/           task service (dedupe, progress, dependencies, recurrence) + maintenance job
+  planning/        deterministic planning engine, inputs, preferences, explanations, service
+  reminders/       reminder timing, lifecycle, dispatch job, recompute hooks
+  automation/      tick auth, job registry, leases/claiming repository, runner, housekeeping
+  briefings/       morning briefing, evening check-in, daily report, proactive context
+  monitoring/      observed external changes, importance rules, notify-once, digest
+  documents/       Telegram document import: download, sniff, PDF/image, extraction, normalize
   conversations/   conversation repository and chat-turn service
   utils/           redaction of secrets in logs and audit records
   api/             health route; v1/ routers (conversations, agent, approvals,
                    telegram_integration, telegram_webhook, notifications, google_integration,
-                   google_sync, calendar, classroom, gmail, weather, context)
+                   google_sync, calendar, classroom, gmail, weather, context, schedule,
+                   tasks, planning, reminders, reports, documents, automation)
   schemas/         Pydantic response/request models (incl. shared pagination)
   database/        declarative Base, URL handling, lazy async engine, session dependency, health check
   models/          SQLAlchemy models and enums (importing the package registers all tables)
 migrations/        Alembic environment (env.py) and versions/ (initial schema; 2a37b101d4a5
                    conversations, approvals and activity fields; 915d319284b0 Telegram
-                   channel and notifications; 771c97982c18 Google integrations and weather)
+                   channel and notifications; 771c97982c18 Google integrations and weather;
+                   3c87e5412575 Phase 6 planning and automation)
 scripts/
   verify_neon.py   connection + CRUD smoke test against DATABASE_URL
 alembic.ini        Alembic config (no URL inside; DIRECT_URL comes from the environment)
@@ -429,7 +616,11 @@ tests/             pytest suite
 docs/
   api.md           API contract for the admin panel
   architecture.md  module layout, request lifecycle, serverless constraints
+  automation.md    ticks, jobs, leases, retries, limits, troubleshooting
+  planning.md      planning engine guarantees, capacity, preferences, regeneration
+  reminders.md     reminder defaults, timing, delivery labels, recurrence
   integrations/
+    vercel-cron.md Vercel Schedules / Cron / pinger setup and verification
     telegram.md    Telegram bot setup, linking, operations and troubleshooting
     google.md      Google Cloud setup, OAuth, sync, security, testing, troubleshooting
     weather.md     Open-Meteo configuration, caching and endpoints
@@ -458,6 +649,8 @@ pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
      `GOOGLE_OAUTH_RETURN_URL` and `GOOGLE_ALLOWED_ACCOUNT_EMAILS` (else `OWNER_EMAIL`);
      `WEATHER_DEFAULT_LOCATION` (see "Google setup" and "Weather
      setup")
+   - `CRON_SECRET` (and optionally `AUTOMATION_PINGER_SECRET`) for the automation tick (see
+     "Phase 6 setup")
 3. Apply migrations from your machine or CI (`uv run alembic upgrade head` with `DIRECT_URL`
    set) before deploying code that needs a new schema. Vercel never runs migrations.
 4. Deploy, then check `https://<deployment>/health`.
@@ -466,7 +659,9 @@ Vercel detects FastAPI from `pyproject.toml` and the `app` object in `app/main.p
 runtime dependencies from `uv.lock` (the `dev` group is skipped) and runs the whole API as one
 Python Function on Python 3.12 (`.python-version`). Repo config:
 
-- `vercel.json` — excludes tests, docs and caches from the function bundle.
+- `vercel.json` — `"framework": "fastapi"`, excludes tests, docs and caches from the
+  function bundle, and declares the automation tick schedule (`schedules`) and the daily
+  `crons` backstop.
 - `.vercelignore` — keeps `.env`, `.venv`, tests and caches out of uploads.
 
 If the Vercel project was created earlier with the Next.js preset, switch the Framework Preset
@@ -509,9 +704,11 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
 - **Queued notifications retry only via a scheduler.** Notifications are delivered inside
   the request that creates them. Ones left `queued` (long Telegram `retry_after`, Telegram
   outage, approval push cut off by its 20 s budget) are retried only when a later scheduler
-  calls `NotificationService.deliver_due()` (Phase 8); nothing calls it yet.
+  calls `NotificationService.deliver_due()`. Since Phase 6 the `reminder_dispatch` job does
+  this on every automation tick (only when ticks arrive).
 - **No retention purge.** `telegram_updates`, `notifications` and `telegram_link_codes` grow
-  without cleanup until Phase 8 adds one.
+  without cleanup. (The Phase 6 `housekeeping` job prunes only automation runs and ticks,
+  old external changes, expired document imports and stale approvals.)
 - **No delivery receipts.** `sent` means Telegram accepted the message; `delivered_at` stays
   empty because Telegram gives bots no delivery or read receipts. A timed-out send is
   `unknown` and never resent.
@@ -531,9 +728,11 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
   days. Publishing would require Google's verification, which includes a security
   assessment for the restricted `gmail.readonly` scope.
 - **No background sync.** Data is only as fresh as the last explicit sync, tool call or
-  `?refresh=true` read. A periodic sync arrives with the scheduler (Phase 8).
-- **Read-only.** NEXUS cannot send or reply to email, or create or change calendar events or
-  Classroom work.
+  `?refresh=true` read. Since Phase 6 the `google_sync` automation job syncs every 30 minutes
+  when ticks arrive.
+- **Read-only.** NEXUS cannot send or reply to email or change Classroom work. (Since
+  Phase 6 it can create, change and delete Calendar events after an opt-in re-consent and
+  your approval.)
 - **Classroom is a full fetch** per sync (no incremental API), bounded by the sync budget.
   Large course loads may need several syncs (`partial` results).
 - **Inferred deadlines are heuristics** (calendar keywords, email date patterns; day/month
@@ -541,12 +740,52 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
   misread deadlines.
 - **Single Google account** per NEXUS user.
 
+## Known limitations (Phase 6)
+
+- **Not deployed.** Everything in Phase 6 has been tested locally only. Scheduled automation
+  is unverified in production; see "Phase 6 status".
+- **Nothing runs without a tick.** There is no background process. If Vercel Schedules, the
+  daily cron and the pinger all stop, no reminder, briefing, check-in, sync or monitoring run
+  happens. Daily jobs are not caught up beyond their lateness window.
+- **Reminders can be late by up to the gap between ticks**: about 5 minutes with the pinger,
+  up to about 30 minutes with Vercel Schedules alone on Hobby (15-minute cadence plus up to
+  15 minutes of jitter), up to a day with only the daily cron. A reminder more than
+  `REMINDER_MAX_LATENESS_MINUTES` (720) late expires instead of being sent; a late one is sent
+  with a late prefix.
+- **"Sent" does not mean "read".** It only means Telegram accepted the message. **A sent
+  reminder cannot be recalled.**
+- **The daily report is not sent to Telegram with the default settings.** It is always
+  generated and stored (`GET /api/v1/reports/daily/{date}`), but sending needs
+  `daily_report_telegram=true` (default false), and the default report time (23:30) is inside
+  the default quiet hours (23:00–07:00); such a run is recorded as succeeded with
+  `telegram: quiet_hours` and is not retried later. Move the report time before 23:00 (or
+  change the quiet hours) and enable `daily_report_telegram` to receive it.
+- **Daily briefings skipped for quiet hours or the daily cap are not retried that day**, even
+  though the handler returns a retry hint: the runner marks a daily job done for the day. The
+  default times (07:30, 21:00) are outside the default quiet hours.
+- **Neon compute.** A tick every 15 minutes wakes the Neon compute about 96 times a day
+  (roughly 8 hours active with the default 5-minute auto-suspend), more with a 5-minute
+  pinger. Check this against your Neon plan; widen the cadence if needed.
+- **Default reminders are created only when an item is saved.** An exam saved as tentative
+  and confirmed later gets no default reminders; the `event` default (60 min) is never
+  auto-created. Add reminders explicitly in those cases.
+- **Single owner, at most 10 users per tick**, and a 25 s budget per tick; on a busy tick
+  some jobs (e.g. `google_sync`, which needs 20 s of budget) wait for the next one.
+- **Document extraction depends on Groq** (text and vision models) and is bounded (10 PDF
+  pages, 60 items, 90 s, 8 MB by default); results are always shown for approval first.
+
 ## Documentation
 
 - [docs/api.md](docs/api.md) — API contract: authentication, error envelope, conversation,
-  agent, approval, Telegram, notification, Google, calendar, classroom, Gmail, weather and
-  context endpoints, planned endpoints
+  agent, approval, Telegram, notification, Google, calendar, classroom, Gmail, weather,
+  context, schedule, task, planning, reminder, report, document and automation endpoints
 - [docs/architecture.md](docs/architecture.md) — architecture and serverless design
+- [docs/automation.md](docs/automation.md) — durable automation: ticks, jobs, leases,
+  retries, briefings, monitoring, limits and troubleshooting
+- [docs/planning.md](docs/planning.md) — the deterministic planning engine
+- [docs/reminders.md](docs/reminders.md) — reminder defaults, timing and delivery
+- [docs/integrations/vercel-cron.md](docs/integrations/vercel-cron.md) — Vercel Schedules,
+  Vercel Cron and external pinger setup
 - [docs/integrations/telegram.md](docs/integrations/telegram.md) — Telegram bot setup and
   operations
 - [docs/integrations/google.md](docs/integrations/google.md) — Google Cloud / OAuth setup,

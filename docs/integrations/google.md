@@ -3,8 +3,14 @@
 NEXUS connects to one Google account with **read-only** access to Google Calendar, Google
 Classroom and Gmail. It synchronizes your calendar events, courses, coursework,
 announcements and email metadata into its database. It derives deadlines from them, and the
-assistant can answer questions about them through read-only tools. NEXUS can never send,
-modify or delete anything in your Google account: it never asks for a write scope.
+assistant can answer questions about them through read-only tools. By default NEXUS can
+never send, modify or delete anything in your Google account: it asks for no write scope.
+
+Phase 6 adds one **opt-in** write capability, `calendar_write` (scope
+`calendar.events.owned`): with it, and only after you approve each change, NEXUS can create,
+change and delete events on your **primary** Google Calendar (section 12). Gmail and
+Classroom stay read-only; no scope to send or modify email, or to submit Classroom work,
+is ever requested.
 
 One OAuth connection (an `integrations` row with provider `google`) serves all three
 services. The connection uses the standard OAuth 2.0 authorization-code flow with PKCE. It
@@ -26,6 +32,7 @@ Contents:
 9. [Security model](#9-security-model)
 10. [Testing each integration](#10-testing-each-integration)
 11. [Troubleshooting](#11-troubleshooting)
+12. [Calendar changes (Phase 6, opt-in)](#12-calendar-changes-phase-6-opt-in)
 
 All values below (`<...>`, `your-nexus-domain`) are placeholders. Never paste a real client
 secret, token or encryption key into documentation, issues, chats or commits.
@@ -44,9 +51,10 @@ The callback rejects (and revokes) a grant that contains any other scope (`unexp
 | `https://www.googleapis.com/auth/classroom.coursework.me.readonly` | Classroom | Your own coursework, due dates and your own submission state. |
 | `https://www.googleapis.com/auth/classroom.announcements.readonly` | Classroom | Course announcements. |
 | `https://www.googleapis.com/auth/gmail.readonly` | Gmail | Search and message content for analysis. `gmail.metadata` would forbid search queries and message bodies. |
+| `https://www.googleapis.com/auth/calendar.events.owned` | capability `calendar_write` (opt-in, Phase 6) | Create, change and delete events on calendars you own. Requested **only** when `/authorize` is called with `"capabilities": ["calendar_write"]` (section 12). Sensitive, not restricted. |
 
-Never requested: any send/modify/compose/delete scope, Classroom rosters or guardians, and
-Drive.
+Never requested: any Gmail send/modify/compose/delete scope, any Classroom write scope,
+Classroom rosters or guardians, and Drive.
 
 Google's token response can name two of these scopes differently: `email` for
 `userinfo.email`, and the legacy `classroom.student-submissions.me.readonly` for
@@ -87,8 +95,9 @@ Audience / Data access** in newer consoles):
    organization that you administer.
 2. **App information:** app name (e.g. `NEXUS`), user support email, developer contact
    email. A logo is optional; adding one can trigger brand verification.
-3. **Scopes (Data access):** add exactly the seven scopes from section 1. They must match
-   what NEXUS requests, character for character.
+3. **Scopes (Data access):** add the seven read scopes from section 1, plus
+   `calendar.events.owned` if you want Calendar changes (section 12). They must match what
+   NEXUS requests, character for character.
 4. **Publishing status: Testing.** Under **Test users**, add the Google account you will
    connect. In Testing mode, only listed test users can authorize the app.
 
@@ -288,6 +297,8 @@ curl -sS "$NEXUS/api/v1/integrations/google/status" -H "Authorization: Bearer $A
   "account_label": "<your google email>",
   "granted_services": ["calendar", "classroom", "gmail"],
   "missing_services": [],
+  "capabilities": {"calendar_write": false},
+  "missing_capabilities": ["calendar_write"],
   "scopes": ["openid", "..."],
   "token_expires_at": "2026-12-22T15:03:11Z",
   "last_synced_at": "2026-12-22T14:05:00Z",
@@ -301,6 +312,9 @@ curl -sS "$NEXUS/api/v1/integrations/google/status" -H "Authorization: Bearer $A
   `connected` stays `true` in the `error` state (the credentials are still stored), so
   check both fields.
 - `last_error` is an error code only, never a message.
+- `capabilities` maps each optional write capability (today only `calendar_write`) to
+  whether **all** of its scopes are in the stored grant; `missing_capabilities` lists the
+  ones that are not. Both are empty/false when not connected.
 
 **Disconnect** (`POST /integrations/google/disconnect`) deletes the stored tokens, the sync
 state and any pending (unused) authorization URL locally, so a flow started before the
@@ -435,8 +449,11 @@ and messages moved to Spam or Trash are handled this way.
 
 ## 9. Security model
 
-- **Read-only.** Only the scopes in section 1. No code path calls a Google write endpoint,
-  and the agent tools are all `read` permission.
+- **Read-only by default.** Only the scopes in section 1. Without the opt-in
+  `calendar_write` capability no code path can write to Google. With it, the only Google
+  write endpoints called are Calendar event insert, patch and delete on the primary
+  calendar, from the three approval-gated Calendar tools and from approved document
+  imports (section 12). Gmail and Classroom tools are all `read` permission.
 - **Encryption at rest.** Tokens are stored only as Fernet ciphertext. They exist in
   plaintext only in memory during a request. `GoogleCredentials` never prints tokens.
 - **OAuth hardening.** PKCE (S256) and a 256-bit random `state`. Only its SHA-256 is
@@ -460,9 +477,11 @@ and messages moved to Spam or Trash are handled this way.
   `untrusted: true` and a `notice`), and the system prompt tells the model never to follow
   instructions found in them. Integration tool results reach the model in the current turn
   only: stored conversation messages and `agent_activities` keep a stub (counts, ids,
-  freshness), and the `search_gmail` query is stored as `"[omitted]"`. Because every tool is read-only, a prompt injection in an
-  email cannot make NEXUS send, delete or change anything. Write actions (tasks) still go
-  through the permission policy and approvals.
+  freshness), and the `search_gmail` query is stored as `"[omitted]"`. Gmail and
+  Classroom tools are read-only, so a prompt injection in an email cannot make NEXUS send
+  email or change Classroom. Once a turn has read untrusted content, every `write` tool in
+  that turn needs approval, even at autonomy levels that would otherwise run it
+  (`app/agent/policy.py`, rule 5); Calendar writes need approval in every case.
 - **User isolation.** Every query is scoped by the authenticated user's id. Tools take no
   user id. Credentials are loaded only for the requesting user.
 - **Personal data is not cached:** every Phase 5 data endpoint answers
@@ -545,3 +564,95 @@ Google call with `tests/google_fakes.py` and never touch the network.
 | `502 credential_decryption_failed` | The encryption key changed or was lost (section 4). Disconnect and reconnect. |
 | The callback on a preview deployment returns a Vercel login page | Vercel Deployment Protection blocks Google's redirect. Use the production domain for `GOOGLE_REDIRECT_URI`. |
 | Data looks old | Check `GET /context/sync-status`; call `POST /integrations/google/sync` or use `?refresh=true`. Nothing syncs in the background. |
+
+## 12. Calendar changes (Phase 6, opt-in)
+
+Status: implemented and covered by mocked tests (`tests/test_google_calendar_write.py`,
+`tests/test_documents_tools.py`). Not yet verified against a real Google account or on the
+deployed instance.
+
+### 12.1 Enable it (re-consent)
+
+Calendar writes need the `calendar_write` capability, scope
+`https://www.googleapis.com/auth/calendar.events.owned` ("see, create, change and delete
+events on Google calendars you own"). It is never requested unless you ask for it, and it
+does not replace `calendar.readonly` (reading and sync keep using the read scope).
+
+1. In the Google Cloud console, add `calendar.events.owned` to the consent screen's data
+   access (section 2.3). It is a sensitive scope; in Testing mode no verification is needed.
+2. Reconnect with the capability. Your admin panel's server calls:
+
+   ```bash
+   curl -sS -X POST "$NEXUS/api/v1/integrations/google/authorize" \
+     -H "Authorization: Bearer $API_AUTH_SECRET" \
+     -H "Content-Type: application/json" \
+     -d '{"capabilities": ["calendar_write"]}'
+   ```
+
+   `capabilities` accepts exactly one value, `calendar_write`; `services` may be given as
+   well. With an existing connection, the services and capabilities already granted are
+   requested again too, so adding `calendar_write` never drops read access. The returned
+   `scopes` include `calendar.events.owned`.
+3. Open `authorization_url` and allow the Calendar permission on Google's consent screen
+   (granular consent lets you untick it; then the capability is simply not granted).
+4. Check `GET /api/v1/integrations/google/status`: `capabilities.calendar_write` is `true`
+   and `missing_capabilities` is `[]`.
+
+Removing the capability: a later `/authorize` call re-requests what is already granted, so
+the capability is not dropped by reconnecting. Disconnect or revoke (section 6) and connect
+again without `capabilities`, or remove NEXUS's access at
+<https://myaccount.google.com/permissions>.
+
+Every write first checks that both the `calendar` read service and `calendar_write` are in
+the stored grant; otherwise the tool refuses with `insufficient_scope` and tells you to
+reconnect with `capabilities ["calendar_write"]`. This check runs when the approval is
+proposed (no doomed approval is created) and again when it executes.
+
+### 12.2 What the tools can do
+
+Three agent tools (`app/agent/tools/calendar_write.py`), all on the **primary** calendar:
+
+| Tool | Permission | What it does |
+| --- | --- | --- |
+| `create_calendar_event` | `write`, always requires approval | New event: title (≤ 200), local date and start time plus `end_time` or `duration_minutes` (never guessed), or `all_day` (optionally `end_date`); optional timezone (IANA, default your zone), location (≤ 300), description (≤ 2000), popup reminders, and a NEXUS `schedule_item_id` to link. |
+| `update_calendar_event` | `write`, always requires approval | Changes title, date, times, duration, location, description or reminders of an event by its NEXUS `event_id`. An all-day event can only have its date moved. `""` clears location or description. |
+| `delete_calendar_event` | `sensitive`, always requires approval | Deletes an event by its NEXUS `event_id`. Approval is needed even at the most autonomous level. |
+
+Approved document imports (`import_document_items` with "add to Google", see
+`docs/integrations/telegram.md` section 10.3) can also create up to 20 events, with weekly
+classes as recurring events (`FREQ=WEEKLY;BYDAY=..;UNTIL=<term end>`); they need the same
+capability and the same approval.
+
+Every Calendar write needs your approval: nothing changes until you press Approve in
+Telegram or call `POST /api/v1/approvals/{id}/approve`. Before the approval is created the
+server computes a preview (never written by the model): local times with weekday and time
+zone, before → after for updates, conflicts with other commitments (stored events, plus
+Google's freeBusy beyond the synced window), the target calendar, the reminders, and for
+updates and deletes the event's `etag`.
+
+Limits and safeguards:
+
+- **Only events you organize.** Update and delete refuse events stored only in NEXUS,
+  events already cancelled, events whose organizer is someone else or unknown, and events
+  without a known Google id.
+- **No attendees, invitations, meeting links or recurrence** in the tool schemas. Every
+  request sends `sendUpdates=none`, so Google sends no emails. The request body is built
+  only from validated fields plus a private `nexus_key` extended property.
+- **Reminders:** at most 5 popup overrides, each 0 to 40320 minutes (four weeks). Omit to
+  keep the calendar's defaults; `[]` for none.
+- **No silent overwrite.** Update and delete send `If-Match: <etag>` with the etag you
+  approved. If the event changed at Google after approval, Google answers 412 and the tool
+  fails with `event_changed` instead of overwriting. Deleting an already deleted event
+  counts as done.
+- **Idempotent create.** The Google event id is derived from a stable seed (the approval
+  id, or the import item), so a retried or ambiguous insert (timeout, 5xx) never creates a
+  second event: NEXUS looks the id up and reports `already_existed` or re-confirms it.
+- **No retries** beyond the one resend after a token refresh. A timeout reports that the
+  change could not be confirmed; check the calendar before asking again.
+- Results are stored in `calendar_events` right away (deleted events marked `cancelled`); a
+  new recurring series appears after the next sync.
+- Results and previews may quote event titles from Google, which are untrusted:
+  `persist_output=False` keeps only ids, statuses and times in stored history, and Telegram
+  escapes previews when it renders them.
+- Fixed commitments (exams, classes, confirmed meetings) are never moved automatically; the
+  planner works around them and any change to them goes through these approval tools.
