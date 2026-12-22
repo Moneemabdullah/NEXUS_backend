@@ -1,9 +1,23 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
   "functions": {
     "app/main.py": {
-      "excludeFiles": "{tests/**,docs/**,migrations/**,scripts/**,alembic.ini,.venv/**,**/__pycache__/**,.pytest_cache/**,.ruff_cache/**,.mypy_cache/**}",
+      "excludeFiles": "{tests/**,docs/**,migrations/**,scripts/**,alembic.ini,.venv/**,**/__pycache__/**,.pytest_cache/**,.ruff_cache/**,.mypy_cache/**,*.log,*.tmp,.env,.env.*}",
       "maxDuration": 300
     }
-  }
+  },
+  "schedules": {
+    "nexus-tick": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/v1/automation/tick",
+      "requestMethod": "POST"
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/v1/automation/tick",
+      "schedule": "30 0 * * *"
+    }
+  ]
 }
