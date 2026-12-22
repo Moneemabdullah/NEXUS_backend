@@ -4,11 +4,11 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base, JSONType, TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import AgentActivityStatus, enum_type
+from app.models.enums import ActivityType, AgentActivityStatus, enum_type
 
 if TYPE_CHECKING:
     from app.models.task import Task
@@ -27,6 +27,17 @@ class AgentActivity(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("conversations.id", ondelete="SET NULL"), index=True
+    )
+    activity_type: Mapped[ActivityType] = mapped_column(
+        enum_type(ActivityType, "activity_type"),
+        nullable=False,
+        default=ActivityType.TOOL_EXECUTION,
+        server_default=ActivityType.TOOL_EXECUTION.value,
+    )
+    tool_name: Mapped[str | None] = mapped_column(String(64))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
     task_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("tasks.id", ondelete="SET NULL"), index=True
     )

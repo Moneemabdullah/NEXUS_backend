@@ -12,7 +12,9 @@ from app.models.enums import AutonomyLevel, enum_type
 
 if TYPE_CHECKING:
     from app.models.activity import AgentActivity
+    from app.models.approval import ApprovalRequest
     from app.models.calendar import CalendarEvent
+    from app.models.conversation import Conversation
     from app.models.integration import Integration
     from app.models.project import Project
     from app.models.schedule import Schedule
@@ -49,6 +51,12 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
     agent_activities: Mapped[list[AgentActivity]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    conversations: Mapped[list[Conversation]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    approval_requests: Mapped[list[ApprovalRequest]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
 

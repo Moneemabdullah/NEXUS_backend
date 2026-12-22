@@ -93,3 +93,31 @@ def enum_type(enum_cls: type[StrEnum], name: str) -> SAEnum:
         length=32,
         values_callable=lambda members: [m.value for m in members],
     )
+
+
+class ConversationStatus(StrEnum):
+    ACTIVE = "active"
+    ARCHIVED = "archived"
+
+
+class MessageRole(StrEnum):
+    SYSTEM = "system"
+    USER = "user"
+    ASSISTANT = "assistant"
+    TOOL = "tool"
+
+
+class ActivityType(StrEnum):
+    CHAT_TURN = "chat_turn"
+    TOOL_EXECUTION = "tool_execution"
+    APPROVAL_REQUEST = "approval_request"
+    APPROVAL_RESOLUTION = "approval_resolution"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    EXECUTED = "executed"
+    FAILED = "failed"

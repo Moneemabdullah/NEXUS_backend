@@ -1,13 +1,19 @@
 """All ORM models. Importing this package registers every table on Base.metadata."""
 
 from app.models.activity import AgentActivity
+from app.models.approval import ApprovalRequest
 from app.models.calendar import CalendarEvent
+from app.models.conversation import Conversation, Message
 from app.models.enums import (
+    ActivityType,
     AgentActivityStatus,
+    ApprovalStatus,
     AutonomyLevel,
+    ConversationStatus,
     DataSource,
     IntegrationProvider,
     IntegrationStatus,
+    MessageRole,
     Priority,
     ProjectStatus,
     ScheduleStatus,
@@ -20,14 +26,21 @@ from app.models.task import Task
 from app.models.user import User, UserProfile
 
 __all__ = [
+    "ActivityType",
     "AgentActivity",
     "AgentActivityStatus",
+    "ApprovalRequest",
+    "ApprovalStatus",
     "AutonomyLevel",
     "CalendarEvent",
+    "Conversation",
+    "ConversationStatus",
     "DataSource",
     "Integration",
     "IntegrationProvider",
     "IntegrationStatus",
+    "Message",
+    "MessageRole",
     "Priority",
     "Project",
     "ProjectStatus",
