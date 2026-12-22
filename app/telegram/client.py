@@ -22,7 +22,7 @@ import httpx
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.telegram.api import BotInfo, InlineKeyboard, SentMessage, WebhookInfo
+from app.telegram.api import BotInfo, InlineKeyboard, ReplyMarkup, SentMessage, WebhookInfo
 from app.telegram.errors import (
     TelegramAuthError,
     TelegramBadRequestError,
@@ -112,7 +112,7 @@ class TelegramClient:
         text: str,
         *,
         parse_mode: str | None = "HTML",
-        reply_markup: InlineKeyboard | None = None,
+        reply_markup: ReplyMarkup | None = None,
     ) -> SentMessage:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -216,6 +216,17 @@ class TelegramClient:
                 if isinstance(allowed, list)
                 else None
             ),
+        )
+
+    async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
+        await self._call(
+            "setMyCommands",
+            {
+                "commands": [
+                    {"command": command, "description": description}
+                    for command, description in commands
+                ]
+            },
         )
 
     async def aclose(self) -> None:

@@ -54,6 +54,9 @@ class TelegramWebhookRegisterRequest(BaseModel):
 class TelegramWebhookRegisterRead(BaseModel):
     registered: bool
     url: str
+    # Whether the bot's "/" command menu was set (setMyCommands). Best-effort: false does not
+    # mean the webhook registration failed.
+    commands_registered: bool = False
 
 
 class TelegramWebhookDeleteRead(BaseModel):

@@ -1,6 +1,7 @@
 """HTTP API: /api/v1/integrations/telegram/* on in-memory SQLite with a FakeBot."""
 
 import hashlib
+import re
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -19,8 +20,13 @@ from app.api.v1.telegram_integration import router as telegram_router
 from app.core.config import Settings
 from app.models import TelegramLinkCode, User
 from app.telegram.dependencies import get_telegram_bot
-from app.telegram.errors import TelegramAuthError, TelegramNotConfiguredError
+from app.telegram.errors import (
+    TelegramAuthError,
+    TelegramBadRequestError,
+    TelegramNotConfiguredError,
+)
 from app.telegram.linking import TelegramLinkService
+from app.telegram.menu import BOT_COMMANDS
 from app.telegram.schemas import TgUser
 from tests.fakes import ALICE, BOB, api_client, build_api, sqlite_engine
 from tests.telegram_fakes import OWNER_TG_ID, FakeBot
@@ -328,7 +334,7 @@ async def test_register_success(client_for: ClientFactory, bot: FakeBot) -> None
             json={"drop_pending_updates": True},
         )
     assert response.status_code == 200, response.text
-    assert response.json() == {"registered": True, "url": HOOK_URL}
+    assert response.json() == {"registered": True, "url": HOOK_URL, "commands_registered": True}
     assert bot.sent("set_webhook") == [
         {
             "url": HOOK_URL,
@@ -345,6 +351,62 @@ async def test_register_default_body(client_for: ClientFactory, bot: FakeBot) ->
         response = await c.post(f"{BASE}/webhook/register", headers=ALICE)
     assert response.status_code == 200
     assert bot.sent("set_webhook")[0]["drop_pending_updates"] is False
+
+
+async def test_register_sets_command_menu(client_for: ClientFactory, bot: FakeBot) -> None:
+    async with client_for(**CONFIGURED) as c:
+        response = await c.post(f"{BASE}/webhook/register", headers=ALICE)
+    assert response.status_code == 200
+    assert response.json()["commands_registered"] is True
+    assert bot.sent("set_my_commands") == [{"commands": BOT_COMMANDS}]
+    # The menu is set only after the webhook is registered.
+    methods = [call.method for call in bot.calls]
+    assert methods.index("set_webhook") < methods.index("set_my_commands")
+
+
+async def test_register_command_menu_failure_is_best_effort(
+    client_for: ClientFactory, bot: FakeBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = structlog.testing.CapturingLogger()
+    monkeypatch.setattr(router_module, "logger", structlog.wrap_logger(capture, processors=[]))
+    bot.fail("set_my_commands", TelegramBadRequestError(f"bad {TOKEN}", error_code=400))
+    async with client_for(**CONFIGURED) as c:
+        response = await c.post(f"{BASE}/webhook/register", headers=ALICE)
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "registered": True,
+        "url": HOOK_URL,
+        "commands_registered": False,
+    }
+    warnings = [
+        call.kwargs
+        for call in capture.calls
+        if call.method_name == "warning"
+        and call.kwargs.get("event") == "telegram_set_commands_failed"
+    ]
+    assert warnings == [
+        {"event": "telegram_set_commands_failed", "error_type": "TelegramBadRequestError"}
+    ]
+    assert_no_secrets(response.text)
+    assert TOKEN not in str(capture.calls)
+
+
+async def test_register_set_webhook_failure_skips_command_menu(
+    client_for: ClientFactory, bot: FakeBot
+) -> None:
+    bot.fail("set_webhook", TelegramAuthError("nope", error_code=401))
+    async with client_for(**CONFIGURED) as c:
+        response = await c.post(f"{BASE}/webhook/register", headers=ALICE)
+    assert response.status_code == 502
+    assert bot.sent("set_my_commands") == []
+
+
+def test_bot_commands_are_valid() -> None:
+    names = [name for name, _ in BOT_COMMANDS]
+    assert len(names) == len(set(names))
+    for name, description in BOT_COMMANDS:
+        assert re.fullmatch(r"[a-z0-9_]{1,32}", name)
+        assert 3 <= len(description) <= 256
 
 
 async def test_register_telegram_error_is_safe(client_for: ClientFactory, bot: FakeBot) -> None:

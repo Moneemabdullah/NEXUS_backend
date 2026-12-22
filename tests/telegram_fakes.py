@@ -7,7 +7,7 @@ raise errors (one-shot or persistent) per method.
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.telegram.api import BotInfo, InlineKeyboard, SentMessage, WebhookInfo
+from app.telegram.api import BotInfo, InlineKeyboard, ReplyMarkup, SentMessage, WebhookInfo
 from app.telegram.errors import TelegramError
 from app.telegram.schemas import TgUpdate
 
@@ -56,7 +56,7 @@ class FakeBot:
         text: str,
         *,
         parse_mode: str | None = "HTML",
-        reply_markup: InlineKeyboard | None = None,
+        reply_markup: ReplyMarkup | None = None,
     ) -> SentMessage:
         self._record(
             "send_message",
@@ -130,6 +130,9 @@ class FakeBot:
             max_connections=40,
             allowed_updates=["message", "callback_query"],
         )
+
+    async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
+        self._record("set_my_commands", commands=list(commands))
 
     async def aclose(self) -> None:
         self.closed = True

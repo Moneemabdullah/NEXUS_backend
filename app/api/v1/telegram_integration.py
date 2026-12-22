@@ -38,6 +38,7 @@ from app.telegram.errors import (
     TelegramNotConfiguredError,
 )
 from app.telegram.linking import TelegramLinkService
+from app.telegram.menu import BOT_COMMANDS
 from app.utils.redaction import REDACTED, redact_text
 
 logger = get_logger(__name__)
@@ -234,7 +235,16 @@ async def register_webhook(
             drop_pending_updates=drop,
         )
     logger.info("telegram_webhook_registered", user_id=str(user.id))
-    return TelegramWebhookRegisterRead(registered=True, url=url)
+    # Best-effort: the webhook is already registered; a missing command menu must not fail it.
+    commands_registered = False
+    try:
+        await bot.set_my_commands(list(BOT_COMMANDS))
+        commands_registered = True
+    except TelegramError as exc:
+        logger.warning("telegram_set_commands_failed", error_type=type(exc).__name__)
+    return TelegramWebhookRegisterRead(
+        registered=True, url=url, commands_registered=commands_registered
+    )
 
 
 @router.delete(

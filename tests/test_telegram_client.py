@@ -210,6 +210,24 @@ async def test_delete_webhook() -> None:
     assert rec.last_body == {"drop_pending_updates": False}
 
 
+async def test_set_my_commands() -> None:
+    client, rec = _client(_ok(True))
+    await client.set_my_commands([("tasks", "Pending tasks"), ("help", "What I can do")])
+    assert rec.requests[0].url.path.endswith("/setMyCommands")
+    assert rec.last_body == {
+        "commands": [
+            {"command": "tasks", "description": "Pending tasks"},
+            {"command": "help", "description": "What I can do"},
+        ]
+    }
+
+
+async def test_set_my_commands_error_is_mapped() -> None:
+    client, _ = _client(_fail(400, "Bad Request: BOT_COMMAND_INVALID"))
+    with pytest.raises(TelegramBadRequestError):
+        await client.set_my_commands([("Bad Command", "x")])
+
+
 async def test_get_webhook_info_full() -> None:
     client, rec = _client(
         _ok(

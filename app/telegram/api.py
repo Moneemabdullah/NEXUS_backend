@@ -31,6 +31,9 @@ class WebhookInfo:
 
 
 InlineKeyboard = dict[str, Any]  # {"inline_keyboard": [[{"text": ..., "callback_data": ...}]]}
+# Any reply_markup sendMessage accepts: an inline keyboard, a reply keyboard
+# ({"keyboard": [[{"text": ...}]], ...}), {"remove_keyboard": true} or {"force_reply": true}.
+ReplyMarkup = dict[str, Any]
 
 
 class BotApi(Protocol):
@@ -42,7 +45,7 @@ class BotApi(Protocol):
         text: str,
         *,
         parse_mode: str | None = "HTML",
-        reply_markup: InlineKeyboard | None = None,
+        reply_markup: ReplyMarkup | None = None,
     ) -> SentMessage: ...
 
     async def edit_message_text(
@@ -73,5 +76,9 @@ class BotApi(Protocol):
     async def delete_webhook(self, *, drop_pending_updates: bool = False) -> None: ...
 
     async def get_webhook_info(self) -> WebhookInfo: ...
+
+    async def set_my_commands(self, commands: list[tuple[str, str]]) -> None:
+        """Set the bot's command menu. Each item is (command without "/", description)."""
+        ...
 
     async def aclose(self) -> None: ...
