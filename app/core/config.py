@@ -21,6 +21,16 @@ _WEBHOOK_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 # longer than budget + 2 * API timeout for every valid configuration.
 SYNC_REQUEST_LIMIT_SECONDS = 280.0
 SYNC_OVERHEAD_SECONDS = 20.0
+# Phase 6: the same request limit bounds one automation tick (budget + two Google calls +
+# this overhead) and one document upload (extraction + the agent turn + this overhead).
+AUTOMATION_OVERHEAD_SECONDS = 20.0
+DOCUMENT_OVERHEAD_SECONDS = 30.0
+DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+# Telegram bots can download at most 20 MB.
+DOCUMENT_HARD_MAX_BYTES = 20 * 1024 * 1024
+# Automation secrets (CRON_SECRET, AUTOMATION_PINGER_SECRET) count as configured only when
+# they match this; a weak value is treated as unset (the tick answers 503).
+_AUTOMATION_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,256}")
 
 
 class Settings(BaseSettings):
@@ -134,6 +144,49 @@ class Settings(BaseSettings):
     default_timezone: str = "Asia/Dhaka"
     approval_ttl_minutes: int = Field(default=60, ge=1, le=7 * 24 * 60)
 
+    # --- Phase 6: durable automation (HTTP ticks; no background workers) ---------------------
+    # Bearer secret Vercel Cron / Vercel Schedules send to /api/v1/automation/tick. Only
+    # usable when it matches [A-Za-z0-9_-]{32,256}. Never logged or returned.
+    cron_secret: SecretStr | None = None
+    # Bearer secret of an external pinger (e.g. cron-job.org); same rules as CRON_SECRET.
+    automation_pinger_secret: SecretStr | None = None
+    # false: the tick answers {ok: true, disabled: true} and runs nothing.
+    automation_enabled: bool = True
+    # Wall-clock budget of one tick (see the request-limit validator below).
+    automation_tick_budget_seconds: float = Field(default=25.0, ge=5, le=240)
+    automation_max_ticks_per_minute: int = Field(default=6, ge=1, le=60)
+    # Consecutive failures after which a job is reported in /automation/failures.
+    automation_max_job_attempts: int = Field(default=5, ge=1, le=50)
+    automation_retry_base_seconds: float = Field(default=60.0, ge=1, le=3600)
+    automation_retry_max_seconds: float = Field(default=3600.0, ge=1, le=24 * 3600)
+    # Budget of the reminder dispatch run after an owner's Telegram message (0 disables it).
+    automation_opportunistic_budget_seconds: float = Field(default=5.0, ge=0, le=30)
+    automation_run_retention_days: int = Field(default=30, ge=1, le=365)
+
+    # --- Phase 6: reminders, monitoring, briefings, planning ---------------------------------
+    # Local hour whole-day reminder offsets snap to ("3 days before" -> 09:00).
+    reminder_default_hour: int = Field(default=9, ge=0, le=23)
+    # A reminder more than this late is expired instead of sent.
+    reminder_max_lateness_minutes: int = Field(default=720, ge=1, le=7 * 24 * 60)
+    reminder_dispatch_batch: int = Field(default=25, ge=1, le=200)
+    monitor_max_notifications_per_run: int = Field(default=5, ge=1, le=50)
+    # Optional one-call AI focus note in the briefing/report (needs GROQ_API_KEY).
+    briefing_ai_summary: bool = True
+    briefing_ai_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
+    planning_max_tasks: int = Field(default=200, ge=1, le=1000)
+
+    # --- Phase 6: document import (Telegram photos/PDFs) -------------------------------------
+    document_max_uploads_per_hour: int = Field(default=10, ge=1, le=100)
+    # Download cap; Telegram bots cannot download more than 20 MB.
+    document_max_bytes: int = Field(default=8 * 1024 * 1024, ge=1024, le=DOCUMENT_HARD_MAX_BYTES)
+    document_max_pdf_pages: int = Field(default=10, ge=1, le=50)
+    # Extraction time budget inside the webhook request (see the request-limit validator).
+    document_extraction_budget_seconds: float = Field(default=90.0, ge=5, le=240)
+    # Model for text extraction. Blank/unset: GROQ_MODEL (see groq_extraction_model_name).
+    groq_extraction_model: str | None = None
+    # Vision model for images and scanned pages. Set but blank: images are politely refused.
+    groq_vision_model: str | None = DEFAULT_GROQ_VISION_MODEL
+
     @field_validator(
         "groq_api_key",
         "api_auth_secret",
@@ -148,6 +201,10 @@ class Settings(BaseSettings):
         "google_oauth_return_url",
         "weather_default_location",
         "weather_timezone",
+        "cron_secret",
+        "automation_pinger_secret",
+        "groq_extraction_model",
+        "groq_vision_model",
         mode="before",
     )
     @classmethod
@@ -310,6 +367,65 @@ class Settings(BaseSettings):
                 "seconds (Vercel's maxDuration is 300)."
             )
         return self
+
+    @model_validator(mode="after")
+    def _phase6_budgets_fit_request_limit(self) -> "Settings":
+        # A tick can overrun its budget by one Google request plus one token refresh.
+        tick = (
+            self.automation_tick_budget_seconds
+            + 2 * self.google_api_timeout_seconds
+            + AUTOMATION_OVERHEAD_SECONDS
+        )
+        if tick > SYNC_REQUEST_LIMIT_SECONDS:
+            raise ValueError(
+                "AUTOMATION_TICK_BUDGET_SECONDS + 2 * GOOGLE_API_TIMEOUT_SECONDS + "
+                f"{AUTOMATION_OVERHEAD_SECONDS:g} must be at most "
+                f"{SYNC_REQUEST_LIMIT_SECONDS:g} seconds (Vercel's maxDuration is 300)."
+            )
+        # A document upload runs extraction and then an agent turn in one webhook request.
+        document = (
+            self.document_extraction_budget_seconds
+            + self.agent_turn_timeout_seconds
+            + DOCUMENT_OVERHEAD_SECONDS
+        )
+        if document > SYNC_REQUEST_LIMIT_SECONDS:
+            raise ValueError(
+                "DOCUMENT_EXTRACTION_BUDGET_SECONDS + AGENT_TURN_TIMEOUT_SECONDS + "
+                f"{DOCUMENT_OVERHEAD_SECONDS:g} must be at most "
+                f"{SYNC_REQUEST_LIMIT_SECONDS:g} seconds (Vercel's maxDuration is 300)."
+            )
+        if self.automation_retry_max_seconds < self.automation_retry_base_seconds:
+            raise ValueError(
+                "AUTOMATION_RETRY_MAX_SECONDS must be at least AUTOMATION_RETRY_BASE_SECONDS."
+            )
+        return self
+
+    @staticmethod
+    def _automation_secret_ok(secret: SecretStr | None) -> bool:
+        return secret is not None and bool(
+            _AUTOMATION_SECRET_PATTERN.fullmatch(secret.get_secret_value())
+        )
+
+    @property
+    def cron_secret_ok(self) -> bool:
+        """CRON_SECRET is set and strong enough ([A-Za-z0-9_-]{32,256}); otherwise the tick
+        endpoint does not accept it."""
+        return self._automation_secret_ok(self.cron_secret)
+
+    @property
+    def pinger_secret_ok(self) -> bool:
+        """AUTOMATION_PINGER_SECRET is set and strong enough (same rule as CRON_SECRET)."""
+        return self._automation_secret_ok(self.automation_pinger_secret)
+
+    @property
+    def automation_configured(self) -> bool:
+        """At least one usable tick secret exists."""
+        return self.cron_secret_ok or self.pinger_secret_ok
+
+    @property
+    def groq_extraction_model_name(self) -> str:
+        """Model for document text extraction: GROQ_EXTRACTION_MODEL, else GROQ_MODEL."""
+        return self.groq_extraction_model or self.groq_model
 
     @property
     def docs_enabled(self) -> bool:
