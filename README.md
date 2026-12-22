@@ -1,36 +1,194 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# NEXUS backend
 
-## Getting Started
+NEXUS is a personal autonomous AI system, built as a **backend-only** Python service. It will
+provide a Groq-powered agent, tasks, planning, memory and integrations (Google, WhatsApp,
+GitHub, weather, Notion) through a versioned REST API consumed by the owner's existing
+portfolio admin panel. There is no frontend in this repository.
 
-First, run the development server:
+Stack: Python 3.12+, FastAPI, Pydantic, structlog, HTTPX, SQLAlchemy 2 (async, psycopg 3) +
+Alembic on Neon PostgreSQL; later the Groq SDK. Runs on the Vercel Python Runtime — no persistent processes;
+automation will use HTTP-triggered jobs and Vercel Schedules.
+
+## Status
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | FastAPI foundation, health endpoint, config, errors, logging, CORS | **Done** |
+| 2 | Neon connection, SQLAlchemy models, Alembic migrations | **Done** |
+| 3 | Groq client and agent orchestrator | Planned |
+| 4 | Personal context, tasks, memory | Planned |
+| 5 | Google integrations (Gmail, Classroom, Calendar) + OAuth endpoints | Planned |
+| 6 | WhatsApp Cloud API | Planned |
+| 7 | GitHub, Open-Meteo weather, optional Notion | Planned |
+| 8 | Scheduled automation and deployment hardening | Planned |
+
+Implemented today: `GET /health`, a consistent JSON error envelope, `X-Request-ID`
+propagation, structured JSON logs, env-driven CORS, and OpenAPI docs (disabled in
+production). There is **no authentication yet** — see [docs/api.md](docs/api.md).
+
+Phase 2 added the database layer only: a lazily created async engine for Neon, a per-request
+session dependency, eight SQLAlchemy models (User, UserProfile, Project, Task, Schedule,
+CalendarEvent, Integration, AgentActivity) and the initial Alembic migration. No endpoint uses
+the database yet, so the API contract is unchanged.
+
+## Local setup
+
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+uv sync                      # create .venv and install deps (including dev tools)
+cp .env.example .env         # then edit values as needed
+uv run uvicorn app.main:app --reload
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Then open:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- http://localhost:8000/health
+- http://localhost:8000/docs (Swagger UI; also `/redoc`, `/openapi.json`)
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+The app imports and starts without any database configuration; `/health` does not touch the
+database. The "Phase 1" and "Phase 2" blocks of `.env.example` are read today; the "Planned"
+block documents variables later phases will need.
 
-## Learn More
+## Database setup (Neon)
 
-To learn more about Next.js, take a look at the following resources:
+NEXUS uses two Neon connection strings for the same database:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| Variable | Neon connection | Used by | Needed where |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | **pooled** (host contains `-pooler`) | the app, for all queries; `scripts/verify_neon.py` | local `.env` and Vercel runtime env |
+| `DIRECT_URL` | **direct** (host without `-pooler`) | Alembic migrations only | wherever you run migrations (local or CI); not needed in the Vercel runtime env |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### 1. Get the connection strings
 
-## Deploy on Vercel
+1. In the [Neon console](https://console.neon.tech), open your project and click **Connect**.
+2. Choose the branch, database and role.
+3. With **Connection pooling** turned **on**, copy the URL → `DATABASE_URL`
+   (host looks like `ep-xxxx-xxxx-pooler.<region>.aws.neon.tech`).
+4. Turn **Connection pooling** **off** and copy the URL → `DIRECT_URL`
+   (same host without `-pooler`).
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+Keep the query string Neon provides (`?sslmode=require&channel_binding=require`). Both
+`postgres://` and `postgresql://` schemes are accepted; the app selects the psycopg 3 driver
+itself. Connection strings are never logged (only a password-redacted form is).
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+### 2. Configure them
+
+- **Local:** put both in `.env` (git-ignored, also excluded from Vercel uploads).
+- **Vercel:** Project Settings → Environment Variables → add `DATABASE_URL` (required at
+  runtime for anything that uses the database). `DIRECT_URL` does not need to be in the
+  Vercel runtime environment; it is only used where migrations are run.
+
+Optional: `DATABASE_CONNECT_TIMEOUT` (seconds, default 10) and `DATABASE_ECHO` (log SQL,
+default false).
+
+### 3. Run migrations (manually)
+
+Migrations **never run automatically** — not on app startup, not on deploy. Run them yourself
+against the direct connection:
+
+```bash
+uv run alembic upgrade head                              # apply all migrations
+uv run alembic downgrade -1                              # roll back the latest migration
+uv run alembic current                                   # show the applied revision
+uv run alembic check                                     # fail if models and DB have drifted
+uv run alembic revision --autogenerate -m "describe change"   # new migration from model changes
+```
+
+`migrations/env.py` reads `DIRECT_URL` from the environment (or `.env`); the URL is never
+stored in `alembic.ini`. It refuses to run if `DIRECT_URL` is missing or its host contains
+`-pooler`, and it never falls back to the pooled `DATABASE_URL` (PgBouncer transaction pooling
+is unsafe for DDL and Alembic's version locking). Review autogenerated migrations before
+applying them.
+
+### 4. Verify the connection
+
+```bash
+uv run python -m scripts.verify_neon
+```
+
+Uses `DATABASE_URL` only (run migrations first). It runs `SELECT 1`, prints the database name,
+user and server version, then does a small create/read/update/delete smoke test on a throwaway
+`nexus-smoke-…@example.invalid` user and deletes everything it created (also on failure).
+
+Verified for Phase 2: the initial migration was applied to the Neon database (PostgreSQL 18)
+via the direct URL and `alembic check` reports no drift; the pooled connection passed
+`SELECT 1` and the CRUD smoke test with cleanup; `upgrade` → `downgrade` → `upgrade` was
+verified on a local PostgreSQL 17.
+
+## Tests and quality checks
+
+```bash
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy app
+```
+
+Tests never use production credentials. Tests whose behaviour SQLite reproduces faithfully
+run everywhere; PostgreSQL-specific tests run only when
+`TEST_DATABASE_URL` points at a **disposable** PostgreSQL database and are skipped otherwise:
+
+```bash
+docker run -d --name nexus-pg-test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=nexus_test \
+  -p 55432:5432 postgres:17-alpine
+TEST_DATABASE_URL=postgresql://postgres:test@localhost:55432/nexus_test uv run pytest
+docker rm -f nexus-pg-test   # when done
+```
+
+Never point `TEST_DATABASE_URL` at Neon production — the tests create and drop tables.
+
+## Project structure
+
+```
+app/
+  main.py          FastAPI app factory + ASGI entrypoint (`app`); disposes the DB engine on shutdown
+  core/            settings, errors, logging, request-context middleware
+  api/             health route; v1/ router for versioned endpoints
+  schemas/         Pydantic response/request models
+  database/        declarative Base, URL handling, lazy async engine, session dependency, health check
+  models/          SQLAlchemy models and enums (importing the package registers all tables)
+migrations/        Alembic environment (env.py) and versions/ (initial schema)
+scripts/
+  verify_neon.py   connection + CRUD smoke test against DATABASE_URL
+alembic.ini        Alembic config (no URL inside; DIRECT_URL comes from the environment)
+tests/             pytest suite
+docs/
+  api.md           API contract for the admin panel
+  architecture.md  module layout, request lifecycle, serverless constraints
+  reference/       data-model draft (Prisma, from the removed Next.js prototype)
+pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
+```
+
+## Deploying to Vercel
+
+1. Import this repository as a new project in Vercel. It deploys with the Vercel Python
+   Runtime; the FastAPI ASGI app is `app.main:app`.
+2. Set environment variables in Project Settings → Environment Variables (see
+   `.env.example`). At minimum for production:
+   - `ENVIRONMENT=production` (disables `/docs`, `/redoc`, `/openapi.json`)
+   - `LOG_JSON=true`
+   - `CORS_ALLOWED_ORIGINS=<your admin panel origin>` if the browser calls the API directly
+   - `DATABASE_URL=<Neon pooled connection string>` (see "Database setup (Neon)")
+3. Apply migrations from your machine or CI (`uv run alembic upgrade head` with `DIRECT_URL`
+   set) before deploying code that needs a new schema. Vercel never runs migrations.
+4. Deploy, then check `https://<deployment>/health`.
+
+Vercel detects FastAPI from `pyproject.toml` and the `app` object in `app/main.py`, installs
+runtime dependencies from `uv.lock` (the `dev` group is skipped) and runs the whole API as one
+Python Function on Python 3.12 (`.python-version`). Repo config:
+
+- `vercel.json` — excludes tests, docs and caches from the function bundle.
+- `.vercelignore` — keeps `.env`, `.venv`, tests and caches out of uploads.
+
+If the Vercel project was created earlier with the Next.js preset, switch the Framework Preset
+to FastAPI (or auto-detect) in Project Settings.
+
+Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
+
+## Documentation
+
+- [docs/api.md](docs/api.md) — API contract, error envelope, auth plan, planned endpoints
+- [docs/architecture.md](docs/architecture.md) — architecture and serverless design
+- [docs/reference/data-model-v0.prisma](docs/reference/data-model-v0.prisma) — original data-model draft
+  (reference only; the SQLAlchemy models in `app/models` are the source of truth)
