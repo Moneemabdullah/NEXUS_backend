@@ -1,9 +1,10 @@
 # NEXUS backend
 
 NEXUS is a personal autonomous AI system, built as a **backend-only** Python service. It will
-provide a Groq-powered agent, tasks, planning, memory and integrations (Google, WhatsApp,
-GitHub, weather, Notion) through a versioned REST API consumed by the owner's existing
-portfolio admin panel. There is no frontend in this repository.
+provide a Groq-powered agent, tasks, planning, memory and integrations (Google, GitHub,
+weather, Notion) through a versioned REST API consumed by the owner's existing portfolio
+admin panel, plus a Telegram bot as its messaging channel. There is no frontend in this
+repository.
 
 Stack: Python 3.12+, FastAPI, Pydantic, structlog, HTTPX, SQLAlchemy 2 (async, psycopg 3) +
 Alembic on Neon PostgreSQL, and the official Groq Python SDK (`groq`). Runs on the Vercel Python Runtime — no persistent processes;
@@ -16,16 +17,16 @@ automation will use HTTP-triggered jobs and Vercel Schedules.
 | 1 | FastAPI foundation, health endpoint, config, errors, logging, CORS | **Done** |
 | 2 | Neon connection, SQLAlchemy models, Alembic migrations | **Done** |
 | 3 | Auth, Groq provider, tool registry, permission policy, approvals, activity log, conversations and agent orchestrator | **Implemented and verified** |
-| 4 | Personal context, tasks, memory | Planned |
+| 4 | Telegram integration & messaging agent (webhook, account linking, commands, approval buttons, notifications) | **Implemented and verified** |
 | 5 | Google integrations (Gmail, Classroom, Calendar) + OAuth endpoints | Planned |
-| 6 | WhatsApp Cloud API | Planned |
+| 6 | Personal context, tasks, memory | Planned |
 | 7 | GitHub, Open-Meteo weather, optional Notion | Planned |
 | 8 | Scheduled automation and deployment hardening | Planned |
 
 Implemented today: `GET /health`, a consistent JSON error envelope, `X-Request-ID`
 propagation, structured JSON logs, env-driven CORS, and OpenAPI docs (disabled in
-production), plus the Phase 3 AI endpoints below — see [docs/api.md](docs/api.md) for the
-full contract.
+production), the Phase 3 AI endpoints and the Phase 4 Telegram and notification endpoints
+below — see [docs/api.md](docs/api.md) for the full contract.
 
 Phase 2 added the database layer only: a lazily created async engine for Neon, a per-request
 session dependency, eight SQLAlchemy models (User, UserProfile, Project, Task, Schedule,
@@ -65,6 +66,34 @@ Phase 3 (AI core) adds:
 - **Schema**: `conversations`, `messages` and `approval_requests` tables plus new
   `agent_activities` columns (migration `2a37b101d4a5`).
 
+Phase 4 (Telegram integration & messaging agent) adds:
+
+- **Telegram bot** (`app/telegram/`): a secret-verified webhook with a durable update ledger
+  (deduplication, rate limits), secure account linking with single-use hashed codes,
+  commands (`/tasks`, `/today`, `/briefing`, `/status`, `/new`, `/unlink`, …), ordinary
+  messages answered by the same agent through `ConversationService` (channel `telegram`),
+  and Approve/Reject buttons for held actions (approvals from API turns are pushed to the
+  linked chat too).
+- **Notifications** (`app/notifications/`): stored, idempotent, delivered inline with
+  bounded retries and never sent twice.
+- **Endpoints** (under `/api/v1`):
+
+  | Method | Path | Auth | Purpose |
+  | --- | --- | --- | --- |
+  | GET | `/integrations/telegram/status` | bearer | Configuration, bot and link status |
+  | POST | `/integrations/telegram/link-code` | bearer | Issue a one-time link code |
+  | POST | `/integrations/telegram/unlink` | bearer | Unlink the Telegram account |
+  | POST | `/integrations/telegram/webhook/register` | bearer | Register the webhook with Telegram |
+  | DELETE | `/integrations/telegram/webhook` | bearer | Remove the webhook |
+  | GET | `/integrations/telegram/webhook/status` | bearer | Telegram's view of the webhook |
+  | POST | `/webhooks/telegram` | Telegram secret header | Receive Telegram updates |
+  | GET | `/notifications` | bearer | Notification history |
+  | GET | `/notifications/{id}` | bearer | One notification |
+  | POST | `/notifications/test` | bearer | Send a test notification |
+
+- **Schema**: `telegram_accounts`, `telegram_link_codes`, `telegram_updates`,
+  `notifications` and `conversations.channel` (migration `915d319284b0`).
+
 ## Local setup
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -82,8 +111,8 @@ Then open:
 
 The app imports and starts without any database configuration; `/health` does not touch the
 database, and it starts without Groq or auth configuration (those fail per request with a
-clear error instead). The "Phase 1", "Phase 2" and "Phase 3" blocks of `.env.example` are
-read today; the "Planned" block documents variables later phases will need.
+clear error instead). The "Phase 1" to "Phase 4" blocks of `.env.example` are read today;
+the "Planned" block documents variables later phases will need.
 
 ## Database setup (Neon)
 
@@ -206,6 +235,24 @@ LLM errors are returned in the standard error envelope:
 | `llm_timeout` | 504 | Groq did not answer within `GROQ_TIMEOUT_SECONDS` |
 | `llm_provider_error` | 502 | connection failure or any other provider error |
 
+## Telegram setup
+
+Telegram is the NEXUS messaging channel. In short:
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and set
+   `TELEGRAM_BOT_TOKEN`.
+2. Generate `TELEGRAM_WEBHOOK_SECRET` with `openssl rand -hex 32` (32–256 chars of
+   `A-Z a-z 0-9 _ -` required) and set
+   `TELEGRAM_WEBHOOK_URL=https://<your-vercel-domain>/api/v1/webhooks/telegram`.
+3. Apply migration `915d319284b0` (`uv run alembic upgrade head`).
+4. Register the webhook: `POST /api/v1/integrations/telegram/webhook/register`.
+5. Get a code from `POST /api/v1/integrations/telegram/link-code` and send `/start <code>`
+   to the bot.
+
+The full guide (BotFather settings, local development with a tunnel, Vercel, commands,
+approvals, notifications, security model, troubleshooting) is
+[docs/integrations/telegram.md](docs/integrations/telegram.md).
+
 ## Authentication
 
 NEXUS has a **single owner** and is called **server-to-server** by the portfolio admin
@@ -278,14 +325,19 @@ app/
   ai/              LLMProvider interface, normalized types, errors, GroqProvider
   agent/           tool registry + built-in tools, permission policy, executor, approvals,
                    activity logger, prompts, context builder, orchestrator
+  telegram/        Telegram channel: Bot API client, webhook ledger, update handler, commands,
+                   account linking, approval buttons, HTML rendering
+  notifications/   notification service (create, deliver, retry) and channel adapters
   conversations/   conversation repository and chat-turn service
   utils/           redaction of secrets in logs and audit records
-  api/             health route; v1/ routers (conversations, agent, approvals)
+  api/             health route; v1/ routers (conversations, agent, approvals,
+                   telegram_integration, telegram_webhook, notifications)
   schemas/         Pydantic response/request models (incl. shared pagination)
   database/        declarative Base, URL handling, lazy async engine, session dependency, health check
   models/          SQLAlchemy models and enums (importing the package registers all tables)
 migrations/        Alembic environment (env.py) and versions/ (initial schema; 2a37b101d4a5
-                   conversations, approvals and activity fields)
+                   conversations, approvals and activity fields; 915d319284b0 Telegram
+                   channel and notifications)
 scripts/
   verify_neon.py   connection + CRUD smoke test against DATABASE_URL
 alembic.ini        Alembic config (no URL inside; DIRECT_URL comes from the environment)
@@ -293,6 +345,8 @@ tests/             pytest suite
 docs/
   api.md           API contract for the admin panel
   architecture.md  module layout, request lifecycle, serverless constraints
+  integrations/
+    telegram.md    Telegram bot setup, linking, operations and troubleshooting
   reference/       data-model draft (Prisma, from the removed Next.js prototype)
 pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
 ```
@@ -310,6 +364,9 @@ pyproject.toml     dependencies and tool config (ruff, mypy, pytest)
    - `API_AUTH_SECRET` and `OWNER_EMAIL` (see "Authentication"); leave `DEV_AUTH_ENABLED`
      unset (it is refused on Vercel and outside development/test anyway)
    - `GROQ_API_KEY` (and optionally `GROQ_MODEL`; see "Groq setup")
+   - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `TELEGRAM_WEBHOOK_URL` (see "Telegram
+     setup"); the function's maximum duration must exceed `AGENT_TURN_TIMEOUT_SECONDS`,
+     because Telegram messages run an agent turn inside the webhook request
 3. Apply migrations from your machine or CI (`uv run alembic upgrade head` with `DIRECT_URL`
    set) before deploying code that needs a new schema. Vercel never runs migrations.
 4. Deploy, then check `https://<deployment>/health`.
@@ -351,10 +408,36 @@ Preview deployments can use `ENVIRONMENT=preview` to keep docs enabled.
   in the schema and list filter only).
 - **Token budgeting is estimated** (~4 characters per token), not measured with a tokenizer.
 
+## Known limitations (Phase 4)
+
+- **LLM turn inside the webhook request.** A Telegram message runs a full agent turn before
+  the webhook answers (no background workers on serverless). Slow turns hold the request
+  open up to `AGENT_TURN_TIMEOUT_SECONDS`; `vercel.json` sets `maxDuration` to 300 s. If the
+  request dies mid-turn, the redelivered message is not re-run; the user is asked to resend.
+- **Queued notifications retry only via a scheduler.** Notifications are delivered inside
+  the request that creates them. Ones left `queued` (long Telegram `retry_after`, Telegram
+  outage, approval push cut off by its 20 s budget) are retried only when a later scheduler
+  calls `NotificationService.deliver_due()` (Phase 8); nothing calls it yet.
+- **No retention purge.** `telegram_updates`, `notifications` and `telegram_link_codes` grow
+  without cleanup until Phase 8 adds one.
+- **No delivery receipts.** `sent` means Telegram accepted the message; `delivered_at` stays
+  empty because Telegram gives bots no delivery or read receipts. A timed-out send is
+  `unknown` and never resent.
+- **Approval traces in Telegram.** An approval's Telegram message is the only Telegram trace
+  of it: the result is edited into that message, and nothing is added to the conversation.
+- **Telegram-HTML message bodies.** `NotificationDraft.message` uses a small Telegram-HTML
+  subset, so a future non-Telegram channel (e.g. email) must convert it.
+- **Single owner.** One NEXUS user and one linked Telegram account; private chats only, text
+  messages only. Switching Telegram accounts requires unlinking first.
+- **Replies are not retried.** If sending a chat reply to Telegram fails, it is logged, not
+  resent (resending the update would repeat the agent turn).
+
 ## Documentation
 
 - [docs/api.md](docs/api.md) — API contract: authentication, error envelope, conversation,
-  agent and approval endpoints, planned endpoints
+  agent, approval, Telegram and notification endpoints, planned endpoints
 - [docs/architecture.md](docs/architecture.md) — architecture and serverless design
+- [docs/integrations/telegram.md](docs/integrations/telegram.md) — Telegram bot setup and
+  operations
 - [docs/reference/data-model-v0.prisma](docs/reference/data-model-v0.prisma) — original data-model draft
   (reference only; the SQLAlchemy models in `app/models` are the source of truth)

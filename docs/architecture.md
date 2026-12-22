@@ -9,7 +9,7 @@ Stack: Python 3.12+, FastAPI, Pydantic (settings + schemas), structlog, HTTPX, S
 
 ## Module layout
 
-### Exists now (Phases 1–3)
+### Exists now (Phases 1–4)
 
 ```
 app/
@@ -28,11 +28,16 @@ app/
     v1/conversations.py  /conversations (create, list, get, messages, send)
     v1/agent.py      /agent/tools, /agent/activity
     v1/approvals.py  /approvals (list, approve, reject)
+    v1/telegram_integration.py  /integrations/telegram (status, link-code, unlink, webhook mgmt)
+    v1/telegram_webhook.py      POST /webhooks/telegram (secret-header auth, no bearer)
+    v1/notifications.py         /notifications (list, get, test)
   schemas/
     health.py        HealthResponse
     conversations.py ConversationCreate/Read, MessageCreate/Read, TurnRead
     agent.py         ToolRead, ActivityRead
     approvals.py     ApprovalRead, ApprovalRejectRequest
+    telegram.py      Telegram status / link-code / webhook request and response models
+    notifications.py NotificationRead, NotificationTestRequest
     pagination.py    PageParams (?limit=&offset=) and Page[T] {items, total, limit, offset}
   ai/
     provider.py      LLMProvider protocol (name, model, complete(), aclose())
@@ -52,6 +57,22 @@ app/
     context.py       build_context(): system prompt + trimmed history + new message
     orchestrator.py  Orchestrator: bounded LLM/tool loop, TurnResult
     dependencies.py  cached registry and policy dependencies
+  telegram/          Telegram channel (Phase 4), see "Telegram channel"
+    api.py           BotApi protocol (the Bot API surface NEXUS uses) + result dataclasses
+    client.py        TelegramClient: HTTPX implementation, error classification, no token in logs
+    errors.py        TelegramError hierarchy; telegram_not_configured / telegram_api_error
+    schemas.py       TgUpdate / TgMessage / TgCallbackQuery (validated subset of Update)
+    webhook.py       secret check, body cap, update ledger, dedupe, rate limits, failure policy
+    handler.py       routes an update: linking, commands, agent turns, callbacks
+    commands.py      /tasks (via list_tasks tool), /today, /status, help and fixed texts
+    linking.py       TelegramLinkService: hashed single-use link codes, link / unlink
+    approvals.py     Approve/Reject buttons on top of ApprovalService
+    render.py        model markdown -> safe Telegram HTML; split at 4096 chars
+    formatting.py    HTML escaping helpers
+    dependencies.py  get_telegram_bot: one client per request, closed afterwards
+  notifications/
+    service.py       NotificationService: create (dedupe), claim, deliver, retry, deliver_due
+    channels.py      channel adapters (Telegram) and failure classification
   conversations/
     repository.py    ConversationRepository: user-scoped queries, ordered message append
     service.py       ConversationService: one atomic chat turn, failed-turn recording
@@ -64,11 +85,13 @@ app/
     session.py       get_db_session dependency / DbSession annotated type
     health.py        check_database(): SELECT 1 + database/user/server version
   models/            User, UserProfile, Project, Task, Schedule, CalendarEvent, Integration,
-                     AgentActivity, Conversation, Message, ApprovalRequest;
+                     AgentActivity, Conversation, Message, ApprovalRequest, TelegramAccount,
+                     TelegramLinkCode, TelegramUpdate, Notification;
                      enums.py (StrEnums stored as VARCHAR + CHECK)
 migrations/
   env.py             Alembic environment (DIRECT_URL only)
-  versions/          initial schema (6fe2bb289b8d); conversations/approvals (2a37b101d4a5)
+  versions/          initial schema (6fe2bb289b8d); conversations/approvals (2a37b101d4a5);
+                     Telegram channel and notifications (915d319284b0)
 scripts/
   verify_neon.py     pooled-connection check + CRUD smoke test
 alembic.ini          Alembic config (no database URL)
@@ -80,11 +103,13 @@ docs/                API contract, architecture, data-model reference
 
 | Package | Purpose | Phase |
 | --- | --- | --- |
-| `app/memory` | Personal context and memory retrieval | 4 |
-| `app/tasks` | Task and project domain logic | 4 |
-| `app/services` | Use-case services shared by routes, agent tools and jobs (dashboard, planning) | 4 |
-| `app/integrations` | Gmail, Classroom, Calendar (5); WhatsApp (6); GitHub, Open-Meteo, Notion (7) | 5–7 |
-| `app/scheduler` | HTTP-triggered job handlers and ScheduledJob bookkeeping | 8 |
+| `app/integrations` | Gmail, Classroom, Calendar (5); GitHub, Open-Meteo, Notion (7) | 5, 7 |
+| `app/memory` | Personal context and memory retrieval | 6 |
+| `app/tasks` | Task and project domain logic | 6 |
+| `app/services` | Use-case services shared by routes, agent tools and jobs (dashboard, planning) | 6 |
+| `app/scheduler` | HTTP-triggered job handlers and ScheduledJob bookkeeping (incl. `NotificationService.deliver_due`) | 8 |
+
+Messaging is Telegram (`app/telegram`, Phase 4); no other messaging platform is planned.
 
 Routes stay thin: they validate input (Pydantic schemas), call a service, and return a schema.
 Agent tools call the same services, so the agent never has a privileged side path.
@@ -119,6 +144,8 @@ The app runs as Vercel Python Functions, so:
 - **Execution time limits.** Long agent runs must be bounded; multi-step work that needs
   human approval is persisted (`ApprovalRequest`) and resumed by a later request.
 - **Logs to stdout** as JSON, which Vercel collects.
+- **Webhooks are handled inside the request.** Telegram updates are recorded in a durable
+  ledger and processed before the 200 response (see "Telegram channel").
 
 Deployment details are in the README's "Deploying to Vercel" section and the Vercel
 configuration in the repository.
@@ -250,7 +277,7 @@ cached per process (`app/agent/dependencies.py`).
 | --- | --- | --- | --- |
 | `get_current_datetime` | read | `timezone?` (IANA) | defaults to the user's timezone; 2 s timeout |
 | `get_user_profile` | read | none | name, email, timezone, locale, working hours, autonomy level |
-| `list_tasks` | read | `status?`, `limit` (1–50, default 20) | soonest due first |
+| `list_tasks` | read | `status?`, `pending` (bool, default false: only `todo`/`in_progress`/`blocked`; ignored when `status` is set), `limit` (1–50, default 20) | soonest due first |
 | `create_task` | write | `title`, `description?`, `priority`, `due_at?` (offset required), `estimated_minutes?`, `project_id?` | project must belong to the user |
 | `update_task_status` | write | `task_id`, `status` | sets/clears `completed_at`; another user's task is "not found" |
 
@@ -430,6 +457,206 @@ with the schemas in `app/schemas`, resolve `CurrentUser`, call the service/repos
 return response schemas. One `LLMProvider` is created per request (`get_llm_provider`) and
 closed afterwards. See [api.md](api.md) for the full contract.
 
+## Telegram channel (Phase 4)
+
+Telegram is the NEXUS messaging channel: another interface to the same agent, not a second
+agent. Setup and operations: [integrations/telegram.md](integrations/telegram.md); endpoint
+contracts: [api.md](api.md#telegram-integration).
+
+### Inbound flow (Telegram → NEXUS)
+
+```
+Telegram servers
+   │  HTTPS POST /api/v1/webhooks/telegram
+   │  X-Telegram-Bot-Api-Secret-Token: <TELEGRAM_WEBHOOK_SECRET>
+   ▼
+verify_secret (route dependency, before the body is read)
+   │  unset → 503 webhook_not_configured; wrong/missing → 401 (hmac.compare_digest)
+   ▼
+read_body (≤ 256 KB, else 413) → parse_update (TgUpdate, else 400)
+   ▼
+Update ledger: INSERT telegram_updates (unique update_id, PROCESSING) + COMMIT
+   │  insert fails (DB down)      → 503, Telegram retries
+   │  duplicate, finished             → 200 {"ok": true, "duplicate": true}
+   │  duplicate, PROCESSING ≤ 330 s   → 503 update_in_progress (Telegram retries)
+   │  duplicate, PROCESSING > 330 s   → reclaimed (optimistic lock on attempts);
+   │      a reclaimed plain text message is NOT re-run → FAILED failed:abandoned
+   │      + "I was interrupted… please send it again"; commands/callbacks re-run
+   ▼
+Filters (counted from the ledger, no memory state)
+   │  check itself fails (DB error)          → claim row deleted, 503, Telegram retries
+   │  edited_message / unsupported           → IGNORED ignored:unsupported
+   │  > TELEGRAM_MAX_UPDATES_PER_MINUTE       → IGNORED ignored:rate_limited (no reply)
+   │  unlinked and > ..._UNLINKED_UPDATES_PER_HOUR → IGNORED ignored:rate_limited_unlinked
+   ▼
+handler.handle_update  (private chats only; bots and groups ignored)
+   ├─ sender not linked ─► /start <code> → TelegramLinkService.redeem
+   │                       anything else → linking instructions (no LLM, no tools, no data)
+   ├─ command ───────────► /help /status /tasks (list_tasks pending=true via executor) /today
+   │                       /briefing (agent turn) /new /link /unlink (confirm button)
+   ├─ text ──────────────► ConversationService.send_message(channel=telegram,
+   │                         conversation_id=telegram_accounts.conversation_id)
+   │                       → render_markdown → split_html (4096) → sendMessage
+   │                       → approval_required tool calls → notify_pending_approvals
+   └─ callback_query ────► apr:a|r:<hex> → ApprovalService.approve/reject (user-scoped)
+                           → editMessageText with the stored outcome, buttons removed
+   ▼
+ledger row → PROCESSED (outcome label, e.g. "message", "command:/tasks")
+   or FAILED (unexpected exception: class name only, generic apology sent)
+   ▼
+200 {"ok": true}
+```
+
+Outcome labels stored in `telegram_updates.outcome` (≤ 64 chars) include `message`,
+`message:error:<code>`, `message:too_long`, `command:/<name>`, `command:/start:linked`,
+`command:/start:invalid_code`, `command:/start:conflict`, `command:unknown`,
+`callback:approval_executed|failed|rejected|conflict|not_found`, `callback:unlink`,
+`ignored:unlinked`, `ignored:not_private`, `ignored:unsupported`, `ignored:rate_limited`,
+`ignored:callback_unauthorized`, `failed` and `failed:abandoned`.
+
+### Outbound flow (NEXUS → Telegram)
+
+```
+caller (notify_pending_approvals after Telegram or API turns; POST /notifications/test;
+        later: the Phase 8 scheduler via deliver_due)
+   ▼
+NotificationService.create(draft)       INSERT notifications (QUEUED), COMMIT
+   │  same (user_id, dedupe_key) → existing row returned, not sent again
+   ▼
+NotificationService.deliver(row)
+   │  claim: UPDATE … SET status=SENDING, attempts+1 WHERE status=QUEUED; COMMIT
+   │  (0 rows → someone else owns it; return as is)
+   ▼
+TelegramChannelAdapter.send → TelegramClient.send_message(chat_id, HTML, buttons)
+   ├─ ok                → SENT (sent_at, provider_message_id; delivered_at stays NULL)
+   ├─ 403 Forbidden     → FAILED chat_unreachable
+   ├─ 400 / auth / not linked → FAILED (bad_request / telegram_auth_failed / telegram_not_linked)
+   ├─ 429 retry_after ≤ NOTIFICATION_MAX_INLINE_RETRY_SECONDS → sleep, retry inline
+   │  429 longer        → QUEUED, next_attempt_at = now + retry_after
+   ├─ 5xx / network     → retry inline (0.5 s, 1 s), then QUEUED with backoff
+   ├─ attempts ≥ NOTIFICATION_MAX_ATTEMPTS → FAILED retries_exhausted
+   └─ timeout           → UNKNOWN (may have arrived; never auto-resent)
+```
+
+Replies to the owner's own messages and command answers are sent directly with
+`send_message` (not stored as notifications); a failed reply is logged and not retried,
+because retrying the update would repeat its side effects (e.g. a second agent turn).
+
+### Linking
+
+`TelegramLinkService` (`app/telegram/linking.py`):
+
+- `issue_code(user_id)`: at most 5 codes per user per 10 minutes (`429 rate_limited`),
+  revokes the user's unused codes, stores `sha256(code)` for a `secrets.token_urlsafe(24)`
+  code with `expires_at = now + TELEGRAM_LINK_CODE_TTL_MINUTES`, commits, returns the plain
+  code once.
+- `redeem(code, telegram_user, chat_id)`: shape check before any query; locks the code row
+  (`FOR UPDATE`); unknown/used/revoked/expired → one generic `LinkCodeError`. Locks any
+  account holding that Telegram user id: active for another user → `telegram_account_conflict`
+  (409); inactive for another user → removed. Then marks the code used, creates or updates
+  the owner's `telegram_accounts` row (`is_active`, chat id, display names, `linked_at`),
+  revokes other unused codes and upserts `integrations` (provider `telegram`, status
+  `connected`, `external_account_id` = Telegram user id). One commit. While the owner's link
+  is active, a code redeemed from a **different** Telegram account is refused
+  (`telegram_account_conflict`): unlink first (API or `/unlink`), then link with a new code.
+- `unlink(user_id)`: `is_active=false`, `unlinked_at`, revoke unused codes, integration
+  status `revoked`. The row is kept; relinking needs a new code.
+
+### Approvals from Telegram
+
+`app/telegram/approvals.py` adds buttons to the Phase 3 approval workflow; it does not add a
+second approval path.
+
+- After a turn that created approvals, `notify_pending_approvals()` sends each still-pending
+  one as an `approval_request` notification (dedupe key `approval:<id>`) with **Approve** /
+  **Reject** buttons. It is shared by the Telegram handler and the HTTP conversation
+  endpoints (`app/api/v1/conversations.py`), so API turns are pushed to Telegram too. Best
+  effort and never fails the turn: skipped when `TELEGRAM_BOT_TOKEN` is unset or the user is
+  not linked; the whole loop is bounded by `APPROVAL_NOTIFY_BUDGET_SECONDS` (20 s), and a
+  notification cut off stays `QUEUED`. `callback_data` is `apr:a:<32 hex>` /
+  `apr:r:<32 hex>`, only a pointer.
+- The message lists the action, tool, expiry and **every argument key** (at most 12 fields,
+  each value sanitized and capped at 200 chars). If anything is shortened, redacted or
+  omitted it adds "Some details are shortened or hidden here. Review the full request in
+  NEXUS before approving."
+- Approvals are resolved either by the `/approvals` API or by these buttons; both call
+  `ApprovalService`.
+- A press is accepted only from the active linked Telegram user, in the linked chat, for an
+  active NEXUS user; otherwise "Not authorized". `ApprovalService` is constructed for the
+  linked account's `user_id`, so another user's approval id is "not found".
+- After `approve()` / `reject()` the message is edited to the row's real state (`executed`
+  with a sanitized result, `failed` with a redacted error, or `rejected`), buttons removed.
+  A non-pending request (`approval_not_pending`, including expiry) answers "Already
+  <status>" and edits the message to the current state.
+- Text such as "approve" is an ordinary chat message and never resolves anything.
+
+### Conversations
+
+Telegram messages use `ConversationService.send_message(..., channel=telegram)`, the same
+atomic turn as the HTTP API. `conversations.channel` (`api` | `telegram`) is set when the
+conversation is created and selects a short, phone-friendly reply style in the system prompt
+(`CHANNEL_STYLE` in `app/agent/prompts.py`). `telegram_accounts.conversation_id` holds the
+current Telegram conversation; it is replaced when missing or archived and cleared by `/new`.
+The reply is converted from markdown to a fixed set of balanced tags (`b`, `i`, `code`,
+`pre`) with everything else escaped, and split into ≤ 4096-character messages.
+
+### Security model
+
+- **Strong webhook secret.** `TELEGRAM_WEBHOOK_SECRET` must be 32–256 chars of
+  `A-Z a-z 0-9 _ -` (`Settings.telegram_webhook_secret_ok`); a weaker one counts as not
+  configured (webhook 503 `webhook_not_configured`; register 503 `telegram_not_configured`
+  with `details.invalid`).
+- **Token goes only to Telegram.** `TELEGRAM_API_BASE_URL` is honoured only when
+  `ENVIRONMENT=test`; otherwise requests always go to `https://api.telegram.org`.
+- **Two separate credentials.** The webhook accepts only the Telegram secret header; the
+  management endpoints accept only owner auth. Neither works for the other.
+- **Fail closed.** No `TELEGRAM_WEBHOOK_SECRET` → every webhook request is rejected (503).
+- **Identity** is the numeric Telegram user id proven by redeeming a hashed, single-use,
+  expiring code issued to the authenticated owner. Usernames are display data only.
+- **Unlinked senders** reach only the linking code path: no LLM, tools or owner data, and at
+  most `TELEGRAM_MAX_UNLINKED_UPDATES_PER_HOUR` updates per hour (brute-force throttling;
+  codes have 192 bits of entropy anyway).
+- **Private chats only**; group, channel and bot senders are ignored.
+- **Secrets.** `TELEGRAM_BOT_TOKEN` and `TELEGRAM_WEBHOOK_SECRET` are `SecretStr`. The client
+  never logs request URLs (they contain the token), bodies or message text; Telegram error
+  descriptions are redacted (token patterns removed). The `httpx` and `httpcore` loggers are
+  held at `WARNING` because they log request URLs. API responses never include either
+  secret; `last_error_message` is redacted.
+- **Privacy.** The ledger stores ids, type, status, outcome label and an error class name,
+  never message text. Logs carry `update_id`, `update_type`, `status` and `outcome` only.
+  Link codes are never logged.
+- **Bounded input.** 256 KB body cap; text over 8192 chars fails validation; messages over
+  4000 chars are refused; callback data ≤ 64 bytes and strictly parsed.
+
+### Serverless design
+
+- **Ledger first, then work, then ack.** The update is committed before processing, so it is
+  never acknowledged unrecorded; if the database is down Telegram gets 503 and retries. If
+  the rate-limit query fails after the claim, the claim row is deleted so the retry is
+  processed normally.
+- **No workers.** There are no background tasks or queues: the handler, including a full
+  agent turn, runs inside the webhook request, bounded by `AGENT_TURN_TIMEOUT_SECONDS`
+  (default 90 s, below Vercel's function limit). Telegram waits for the response.
+- **Redelivery.** Telegram retries on errors/timeouts. The unique `update_id` turns retries
+  of finished updates into `duplicate` acks (200). A retry of an update still `PROCESSING`
+  gets 503 `update_in_progress`, so Telegram keeps retrying until the owner finishes or dies.
+  `STALE_PROCESSING_SECONDS = 330` exceeds `vercel.json`'s `maxDuration = 300`, so a row is
+  reclaimed only after its request must have ended. Reclaimed commands and callbacks are
+  re-run (safe: a repeated approve gets a conflict); a reclaimed plain text message is not,
+  because the dead turn may have committed tool side effects. It becomes `FAILED
+  failed:abandoned` and the user is asked to resend.
+- **No poison loops.** Unexpected handler failures are recorded as `FAILED` and acknowledged
+  with 200.
+- **Bounded external calls.** Bot API calls use `TELEGRAM_API_TIMEOUT_SECONDS` in total
+  (connect ≤ 5 s); the client never retries itself. Notification delivery does at most 2
+  short inline retries; approval pushes after a turn are capped at 20 s.
+- **Later delivery.** `NotificationService.deliver_due()` first moves `SENDING` rows older
+  than 10 minutes to `UNKNOWN` (`error_summary` `stuck_sending`, never resent), then sends
+  `QUEUED` notifications whose `next_attempt_at` has passed. Nothing calls it yet; the scheduled-automation phase (8)
+  will call it from a `CRON_SECRET`-protected endpoint.
+- **One Bot API client per request** (`get_telegram_bot`), closed afterwards, like the LLM
+  provider.
+
 ## Database
 
 ### Configuration
@@ -525,9 +752,13 @@ they own.
 | CalendarEvent (`calendar_events`) | title, description, location, starts_at, ends_at, is_all_day, source, external_id | unique (user_id, source, external_id); ends_at ≥ starts_at; index (user_id, starts_at) | optional integration and task, both `SET NULL` |
 | Integration (`integrations`) | provider, status, account_label, external_account_id, scopes (JSON list), encrypted_credentials, token_expires_at, last_synced_at, last_error | unique (user_id, provider); index (user_id, status) | its calendar events survive deletion (`SET NULL`) |
 | AgentActivity (`agent_activities`) | agent, action, status, summary, input/output (JSON), error_message, requires_approval, started_at, completed_at; Phase 3: activity_type, tool_name, duration_ms, conversation_id | indexes (user_id, created_at DESC), (user_id, status), (conversation_id) | optional task and conversation (both `SET NULL`) |
-| Conversation (`conversations`) | title, status (`active`/`archived`), last_message_at, message_count (highest message sequence used) | index (user_id, last_message_at DESC) | cascades with user; owns its messages |
+| Conversation (`conversations`) | title, status (`active`/`archived`), channel (`api`/`telegram`, Phase 4, default `api`), last_message_at, message_count (highest message sequence used) | index (user_id, last_message_at DESC) | cascades with user; owns its messages |
 | Message (`messages`) | sequence, role (`system`/`user`/`assistant`/`tool`), content, metadata (JSON, internal), token_usage (JSON), created_at | unique (conversation_id, sequence) | `CASCADE` with its conversation |
 | ApprovalRequest (`approval_requests`) | action, tool_name, arguments (JSON), status, expires_at, resolved_at, result (JSON), error_message | indexes (user_id, status), (conversation_id) | cascades with user; conversation `SET NULL` |
+| TelegramAccount (`telegram_accounts`) | telegram_user_id (bigint), telegram_chat_id, username, first_name, is_active, linked_at, unlinked_at, last_interaction_at, conversation_id | `user_id` unique (one account per user); `telegram_user_id` unique (one user per account) | cascades with user; conversation `SET NULL` |
+| TelegramLinkCode (`telegram_link_codes`) | code_hash (SHA-256 hex), expires_at, used_at, revoked_at, used_by_telegram_user_id, created_at | `code_hash` unique; index (user_id, created_at) | cascades with user |
+| TelegramUpdate (`telegram_updates`) | telegram_update_id, update_type, telegram_user_id, processing_status (`processing`/`processed`/`ignored`/`failed`), outcome, attempts, processed_at, error_summary | `telegram_update_id` unique (idempotency); index (telegram_user_id, created_at) (rate limits) | not user-owned (ledger of received updates) |
+| Notification (`notifications`) | channel (`telegram`), notification_type, title, message, payload (JSON), status (`queued`/`sending`/`sent`/`failed`/`unknown`), dedupe_key, attempts, scheduled_at, next_attempt_at, sent_at, delivered_at, failed_at, error_summary, provider_message_id | unique (user_id, dedupe_key); indexes (user_id, created_at DESC), (status, next_attempt_at) | cascades with user |
 
 **Phase 3 notes.** Messages are ordered by `sequence` (1, 2, 3, … per conversation), not by
 timestamp; the next value comes from `conversations.message_count`, incremented under a row
@@ -544,10 +775,17 @@ idempotent; manual records have a NULL `external_id`, and NULLs never collide in
 arrives with the OAuth phase, so nothing writes it yet.
 
 Enums: `TaskStatus`, `Priority`, `ProjectStatus`, `DataSource` (manual, agent, gmail,
-google_classroom, google_calendar, github, whatsapp, notion), `ScheduleStatus`,
-`AutonomyLevel`, `IntegrationProvider`, `IntegrationStatus`, `AgentActivityStatus`, and in
-Phase 3 `ConversationStatus`, `MessageRole`, `ActivityType`, `ApprovalStatus` — see
-`app/models/enums.py`.
+google_classroom, google_calendar, github, telegram, notion), `ScheduleStatus`,
+`AutonomyLevel`, `IntegrationProvider` (gmail, google_calendar, google_classroom, telegram,
+github, open_meteo, notion), `IntegrationStatus`, `AgentActivityStatus`, in Phase 3
+`ConversationStatus`, `MessageRole`, `ActivityType`, `ApprovalStatus`, and in Phase 4
+`ConversationChannel`, `TelegramUpdateStatus`, `NotificationChannel`, `NotificationType`,
+`NotificationStatus` — see `app/models/enums.py`.
+
+**Phase 4 notes.** Telegram is the messaging platform: migration `915d319284b0` replaces the
+previously planned messaging value with `telegram` in the stored data and in the CHECK
+constraints of `integrations.provider` and `projects`/`tasks`/`calendar_events.source`. `notifications.delivered_at` stays NULL for
+Telegram (bots get no delivery receipts); `sent_at` means Telegram accepted the message.
 
 ### Changes from the Prisma draft
 
@@ -555,7 +793,10 @@ Phase 3 `ConversationStatus`, `MessageRole`, `ActivityType`, `ApprovalStatus` �
 reference, not a specification. It is not read by anything. Differences:
 
 - **UUID primary keys** instead of `cuid()` strings.
-- **Deferred to later phases:** the `Memory` and `Notification` models (and their enums),
+- **Notification** (added in Phase 4) is redesigned around delivery state: channel
+  `telegram`, statuses `queued/sending/sent/failed/unknown`, attempts, retry time, dedupe
+  key.
+- **Deferred to later phases:** the `Memory` model (and its enums),
   `Task.tags`, `Task.rescheduleCount` and `Memory.tags`. They will be added by migration when
   the features that use them are built.
 - **One Schedule per user per day** (unique (user_id, plan_date)) instead of non-unique
@@ -577,9 +818,11 @@ Still planned (not in the schema yet):
 | --- | --- | --- |
 | `6fe2bb289b8d` | `20261222_6fe2bb289b8d_initial_schema.py` | the eight Phase 2 tables |
 | `2a37b101d4a5` | `20261222_2a37b101d4a5_conversations_approvals_and_activity_.py` | `conversations`, `messages`, `approval_requests`; `agent_activities.conversation_id` (FK `SET NULL`, indexed), `activity_type`, `tool_name`, `duration_ms` |
+| `915d319284b0` | `20261222_915d319284b0_telegram_channel_and_notifications.py` | `telegram_accounts`, `telegram_link_codes`, `telegram_updates`, `notifications`; `conversations.channel` (default `api`); `telegram` replaces the earlier planned messaging value in provider/source CHECKs and data |
 
-Apply with `uv run alembic upgrade head`; the downgrade drops the three tables and four
-columns.
+Apply with `uv run alembic upgrade head`. The `2a37b101d4a5` downgrade drops its three tables
+and four columns; the `915d319284b0` downgrade drops its four tables and
+`conversations.channel` and restores the earlier provider/source value.
 
 ### Verification status
 
