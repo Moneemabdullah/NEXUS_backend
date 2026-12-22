@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Annotated, Literal
 
 from fastapi import Request
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 APP_VERSION = "0.1.0"
@@ -21,6 +21,19 @@ class Settings(BaseSettings):
     api_v1_prefix: str = "/api/v1"
     # Comma-separated origins of the portfolio admin panel, e.g. "https://admin.example.com".
     cors_allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    # Neon pooled connection string (runtime queries). Never logged.
+    database_url: SecretStr | None = None
+    # Neon direct (non-pooled) connection string (Alembic migrations only). Never logged.
+    direct_url: SecretStr | None = None
+    # Seconds to wait when opening a database connection.
+    database_connect_timeout: int = Field(default=10, ge=1, le=60)
+    database_echo: bool = False
+
+    @field_validator("database_url", "direct_url", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("cors_allowed_origins", mode="before")
     @classmethod

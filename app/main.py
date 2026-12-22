@@ -1,5 +1,8 @@
 """FastAPI application factory and ASGI entrypoint (`app`)."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -9,6 +12,15 @@ from app.core.config import APP_VERSION, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
+from app.database.engine import dispose_engine
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # No database work at startup: the engine is created lazily on first use and
+    # migrations are never run here.
+    yield
+    await dispose_engine()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -20,6 +32,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=APP_VERSION,
         description="Backend for NEXUS, a personal autonomous AI operating system.",
         debug=settings.debug,
+        lifespan=lifespan,
         docs_url="/docs" if settings.docs_enabled else None,
         redoc_url="/redoc" if settings.docs_enabled else None,
         openapi_url="/openapi.json" if settings.docs_enabled else None,
