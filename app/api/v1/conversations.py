@@ -27,6 +27,8 @@ from app.schemas.conversations import (
     TurnRead,
 )
 from app.schemas.pagination import Page, PageParams, page_params
+from app.telegram.approvals import notify_pending_approvals
+from app.telegram.dependencies import TelegramBot
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
@@ -50,6 +52,13 @@ def get_conversation_service(
 
 
 Service = Annotated[ConversationService, Depends(get_conversation_service)]
+
+
+async def _notify_approvals(service: ConversationService, bot: TelegramBot, turn: TurnRead) -> None:
+    """Approvals created in this turn also go to the owner's linked Telegram, with buttons."""
+    await notify_pending_approvals(
+        service.session, service.settings, bot, service.user_id, turn.pending_approval_ids
+    )
 
 
 def _turn_read(outcome: TurnOutcome) -> TurnRead:
@@ -79,12 +88,15 @@ def _turn_read(outcome: TurnOutcome) -> TurnRead:
     status_code=status.HTTP_201_CREATED,
     summary="Create a conversation, optionally sending the first message",
 )
-async def create_conversation(body: ConversationCreate, service: Service) -> ConversationCreated:
+async def create_conversation(
+    body: ConversationCreate, service: Service, bot: TelegramBot
+) -> ConversationCreated:
     if body.message is None:
         conversation = await service.create_conversation(body.title)
         return ConversationCreated(conversation=ConversationRead.model_validate(conversation))
     outcome = await service.send_message(body.message, title=body.title)
     turn = _turn_read(outcome)
+    await _notify_approvals(service, bot, turn)
     return ConversationCreated(conversation=turn.conversation, turn=turn)
 
 
@@ -144,7 +156,9 @@ async def list_messages(
     summary="Send a message and get the assistant's reply",
 )
 async def send_message(
-    conversation_id: uuid.UUID, body: MessageCreate, service: Service
+    conversation_id: uuid.UUID, body: MessageCreate, service: Service, bot: TelegramBot
 ) -> TurnRead:
     outcome = await service.send_message(body.content, conversation_id=conversation_id)
-    return _turn_read(outcome)
+    turn = _turn_read(outcome)
+    await _notify_approvals(service, bot, turn)
+    return turn
