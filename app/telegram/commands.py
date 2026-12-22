@@ -13,6 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.activity import ActivityLogger
@@ -22,9 +23,15 @@ from app.agent.tools.base import ToolContext
 from app.agent.tools.builtin import PENDING_TASK_STATUSES
 from app.agent.tools.registry import ArgumentValidationError, ToolRegistry
 from app.core.config import Settings
+from app.core.logging import get_logger
+from app.integrations.context.daily import DailyContextService
+from app.integrations.types import CalendarEventItem, WeatherReport
 from app.models import (
     AutonomyLevel,
     Conversation,
+    Integration,
+    IntegrationProvider,
+    IntegrationStatus,
     Priority,
     Schedule,
     Task,
@@ -35,6 +42,8 @@ from app.models import (
 from app.telegram.api import InlineKeyboard
 from app.telegram.formatting import bold, escape
 from app.utils.time import ensure_aware
+
+logger = get_logger(__name__)
 
 PENDING_STATUSES = PENDING_TASK_STATUSES
 MAX_LISTED = 25
@@ -541,7 +550,99 @@ async def today_text(
         lines += rendered[:MAX_LISTED]
         if not schedule.summary and not rendered:
             lines.append("The schedule has no blocks yet.")
+    lines += await _context_lines(
+        session=session, settings=settings, now=now, user_id=user_id, tz=prefs.timezone, day=today
+    )
     return "\n".join(lines)
+
+
+# Calendar events and weather appended to /today. Reads stored data only (never calls Google)
+# plus the cached WeatherService; any failure leaves /today exactly as it was before.
+
+
+async def _google_connected(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    integration = await session.scalar(
+        select(Integration).where(
+            Integration.user_id == user_id, Integration.provider == IntegrationProvider.GOOGLE
+        )
+    )
+    return (
+        integration is not None
+        and integration.encrypted_credentials is not None
+        and integration.status in (IntegrationStatus.CONNECTED, IntegrationStatus.ERROR)
+    )
+
+
+def _event_line(event: CalendarEventItem, tz: str) -> str:
+    if event.is_all_day:
+        when = "All day"
+    else:
+        zone = ZoneInfo(tz)
+        start = ensure_aware(event.starts_at).astimezone(zone)
+        end = ensure_aware(event.ends_at).astimezone(zone)
+        when = f"{start:%H:%M}-{end:%H:%M}"
+    return f"• {escape(when)} {escape(event.title)}"
+
+
+def _weather_line(report: WeatherReport, day: date) -> str | None:
+    forecast = next((d for d in report.daily if d.date == day), None)
+    parts: list[str] = []
+    condition = (forecast.condition if forecast else None) or (
+        report.current.condition if report.current else None
+    )
+    if condition:
+        parts.append(condition)
+    if (
+        forecast
+        and forecast.temperature_min_c is not None
+        and forecast.temperature_max_c is not None
+    ):
+        parts.append(f"{forecast.temperature_min_c:.0f}-{forecast.temperature_max_c:.0f}°C")
+    elif report.current and report.current.temperature_c is not None:
+        parts.append(f"{report.current.temperature_c:.0f}°C")
+    if forecast and forecast.precipitation_probability_max is not None:
+        parts.append(f"rain {forecast.precipitation_probability_max}%")
+    if not parts:
+        return None
+    stale = " (cached)" if report.stale else ""
+    return f"🌤 Weather in {escape(report.location.name)}: {escape(', '.join(parts))}{stale}"
+
+
+async def _context_lines(
+    *,
+    session: AsyncSession,
+    settings: Settings,
+    now: Callable[[], datetime],
+    user_id: uuid.UUID,
+    tz: str,
+    day: date,
+) -> list[str]:
+    try:
+        connected = await _google_connected(session, user_id)
+        if not connected and not settings.weather_default_location:
+            return []
+        daily = await DailyContextService(session, settings, user_id, now=now).build(day)
+    except SQLAlchemyError:
+        logger.warning("telegram_today_context_failed", error_type="database")
+        await session.rollback()  # /today only read before this point
+        return []
+    except Exception as exc:  # never break /today because of an integration
+        logger.warning("telegram_today_context_failed", error_type=type(exc).__name__)
+        return []
+    lines: list[str] = []
+    if connected:
+        events = [e for e in daily.events if e.status != "cancelled"]
+        lines += ["", bold(f"Calendar ({len(events)})")]
+        if events:
+            lines += [_event_line(e, tz) for e in events[:MAX_LISTED]]
+            if len(events) > MAX_LISTED:
+                lines.append(f"…and {len(events) - MAX_LISTED} more.")
+        else:
+            lines.append("No calendar events today.")
+    weather = _weather_line(daily.weather, day) if daily.weather is not None else None
+    if weather:
+        lines += ["", weather]
+    return lines
 
 
 # --- /status --------------------------------------------------------------------------------

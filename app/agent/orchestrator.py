@@ -9,12 +9,16 @@ Safety properties:
 - Bounded by max iterations, max tool calls per turn and a turn timeout. On the last
   iteration tools are withheld so the model must answer in text.
 - Identical write calls within one turn run once (duplicate protection).
+- Tools with ``persist_output=False`` (untrusted external content) give the model their full
+  result in this turn only: ``TurnResult.new_messages`` (what gets stored and replayed in
+  later turns) holds a stub with the same ``tool_call_id``, and arguments named in
+  ``redact_args`` are replaced by a placeholder in the stored assistant tool calls.
 """
 
 import json
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -23,7 +27,7 @@ from app.agent.activity import ActivityLogger
 from app.agent.approvals import create_approval
 from app.agent.executor import execute_tool
 from app.agent.policy import Decision, PermissionPolicy
-from app.agent.tools.base import ToolContext
+from app.agent.tools.base import ToolContext, persisted_arguments
 from app.agent.tools.registry import ArgumentValidationError, ToolRegistry
 from app.ai.errors import LLMInvalidRequestError
 from app.ai.provider import LLMProvider
@@ -78,6 +82,7 @@ class ToolCallRecord:
 @dataclass
 class TurnResult:
     final_message: str
+    # The turn's messages as they may be stored: untrusted tool content replaced by stubs.
     new_messages: list[LLMMessage]
     state: TurnState
     iterations: int = 0
@@ -117,6 +122,8 @@ class Orchestrator:
         result = TurnResult(final_message="", new_messages=[], state=TurnState.COMPLETED)
         tools = self.registry.definitions()
         executed_writes: set[str] = set()
+        # Tools that returned untrusted external content in this turn (see policy rule 5).
+        untrusted: set[str] = set()
         tool_calls_used = 0
 
         def event(kind: str, **data: Any) -> None:
@@ -151,7 +158,9 @@ class Orchestrator:
 
             assistant = LLMMessage(role="assistant", content=response.content, tool_calls=calls)
             conversation.append(assistant)
-            result.new_messages.append(assistant)
+            result.new_messages.append(
+                replace(assistant, tool_calls=tuple(self._stored_call(c) for c in calls))
+            )
 
             for call in calls:
                 if tool_calls_used >= self.limits.max_tool_calls:
@@ -164,14 +173,16 @@ class Orchestrator:
                     )
                     result.state = TurnState.TOOL_LIMIT
                     approval_id = None
+                    stored_payload = None
                 else:
                     tool_calls_used += 1
-                    status, payload, approval_id = await self._handle_call(
+                    status, payload, approval_id, stored_payload = await self._handle_call(
                         call,
                         ctx=ctx,
                         autonomy=autonomy,
                         activity=activity,
                         executed_writes=executed_writes,
+                        untrusted=untrusted,
                     )
                 event("tool_call", name=call.name, status=status.value)
                 result.tool_calls.append(ToolCallRecord(call.name, status, approval_id))
@@ -182,7 +193,11 @@ class Orchestrator:
                     name=call.name,
                 )
                 conversation.append(tool_message)
-                result.new_messages.append(tool_message)
+                result.new_messages.append(
+                    tool_message
+                    if stored_payload is None
+                    else replace(tool_message, content=json.dumps(stored_payload, default=str))
+                )
 
         # Unreachable when max_iterations >= 1: the last iteration offers no tools. Kept as a
         # guard in case a provider returns tool calls anyway.
@@ -209,6 +224,18 @@ class Orchestrator:
             event("llm_retry", reason="tool_use_failed")
             return await self.provider.complete(conversation, tools=tools)
 
+    def _stored_call(self, call: ToolCall) -> ToolCall:
+        """``call`` as it may be stored: values of the tool's ``redact_args`` replaced."""
+        tool = self.registry.get(call.name)
+        if tool is None or not tool.redact_args:
+            return call
+        try:
+            parsed = json.loads(call.arguments or "{}")
+        except ValueError:
+            parsed = None
+        stored = persisted_arguments(tool, parsed) if isinstance(parsed, dict) else {}
+        return replace(call, arguments=json.dumps(stored))
+
     async def _handle_call(
         self,
         call: ToolCall,
@@ -217,7 +244,10 @@ class Orchestrator:
         autonomy: AutonomyLevel,
         activity: ActivityLogger,
         executed_writes: set[str],
-    ) -> tuple[ToolCallStatus, dict[str, Any], uuid.UUID | None]:
+        untrusted: set[str],
+    ) -> tuple[ToolCallStatus, dict[str, Any], uuid.UUID | None, dict[str, Any] | None]:
+        """Returns (status, payload for the model, approval id, payload to store instead of
+        the model's payload, or None to store it unchanged)."""
         tool = self.registry.get(call.name)
         if tool is None:
             await self._record_rejection(activity, call.name, "Unknown tool requested.")
@@ -227,6 +257,7 @@ class Orchestrator:
                     "status": "error",
                     "error": f"Unknown tool '{call.name[:64]}'. Use only the tools provided.",
                 },
+                None,
                 None,
             )
 
@@ -242,12 +273,18 @@ class Orchestrator:
                     "issues": exc.issues,
                 },
                 None,
+                None,
             )
 
-        decision = self.policy.evaluate(tool, autonomy)
+        decision = self.policy.evaluate(tool, autonomy, untrusted_content=bool(untrusted))
         if decision.decision is Decision.DENY:
             await self._record_rejection(activity, tool.name, decision.reason)
-            return ToolCallStatus.DENIED, {"status": "denied", "error": decision.reason}, None
+            return (
+                ToolCallStatus.DENIED,
+                {"status": "denied", "error": decision.reason},
+                None,
+                None,
+            )
 
         arguments = args.model_dump(mode="json")
         if decision.decision is Decision.REQUIRE_APPROVAL:
@@ -267,7 +304,7 @@ class Orchestrator:
                 status=AgentActivityStatus.AWAITING_APPROVAL,
                 summary=f"Approval requested: {tool.action_label or tool.name}",
                 tool_name=tool.name,
-                input=arguments,
+                input=persisted_arguments(tool, arguments),
                 output={"approval_id": str(approval.id)},
                 requires_approval=True,
                 started_at=now,
@@ -282,6 +319,7 @@ class Orchestrator:
                     "message": "Not done yet. The user must approve this in NEXUS before it runs.",
                 },
                 approval.id,
+                None,
             )
 
         if tool.access == "write":
@@ -294,18 +332,22 @@ class Orchestrator:
                         "error": "An identical change was already made in this turn; not repeated.",
                     },
                     None,
+                    None,
                 )
             executed_writes.add(key)
 
         outcome = await execute_tool(
             tool, args, ctx, activity, default_timeout=self.limits.default_tool_timeout
         )
+        if not tool.persist_output and outcome.status == "succeeded":
+            untrusted.add(tool.name)
         status = {
             "succeeded": ToolCallStatus.SUCCEEDED,
             "failed": ToolCallStatus.FAILED,
             "timed_out": ToolCallStatus.TIMED_OUT,
         }[outcome.status]
-        return status, outcome.to_model_payload(), None
+        stored = None if outcome.content_persisted else outcome.to_persisted_payload()
+        return status, outcome.to_model_payload(), None, stored
 
     async def _record_rejection(
         self, activity: ActivityLogger, tool_name: str, reason: str

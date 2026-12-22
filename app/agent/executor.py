@@ -8,7 +8,13 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from app.agent.activity import ActivityLogger
-from app.agent.tools.base import ToolContext, ToolError, ToolSpec
+from app.agent.tools.base import (
+    ToolContext,
+    ToolError,
+    ToolSpec,
+    persisted_arguments,
+    persisted_output,
+)
 from app.core.logging import get_logger
 from app.models import ActivityType, AgentActivityStatus
 from app.utils.redaction import redact_text
@@ -17,6 +23,10 @@ logger = get_logger(__name__)
 
 ExecutionStatus = Literal["succeeded", "failed", "timed_out"]
 
+# Hard ceiling for any tool, whatever its spec says: the whole turn must fit in the 300 s
+# Vercel function (agent_turn_timeout_seconds is at most 280).
+MAX_TOOL_TIMEOUT_SECONDS = 120.0
+
 
 @dataclass(frozen=True)
 class ToolOutcome:
@@ -24,11 +34,26 @@ class ToolOutcome:
     result: dict[str, Any] | None
     error: str | None
     duration_ms: int
+    # What may be stored instead of ``result``; differs only for tools with
+    # ``persist_output=False`` (a stub without the untrusted external content).
+    persisted_result: dict[str, Any] | None = None
+    content_persisted: bool = True
 
     def to_model_payload(self) -> dict[str, Any]:
+        """Sent to the model in the current turn: the full result."""
         if self.status == "succeeded":
             return {"status": "ok", "result": self.result}
         return {"status": "error", "error": self.error}
+
+    def to_persisted_payload(self) -> dict[str, Any]:
+        """Stored as the conversation's tool message and replayed in later turns."""
+        if self.status == "succeeded" and not self.content_persisted:
+            return {"status": "ok", "result": self.persisted_result}
+        return self.to_model_payload()
+
+    @property
+    def stored_result(self) -> dict[str, Any] | None:
+        return self.result if self.content_persisted else self.persisted_result
 
 
 async def execute_tool(
@@ -41,7 +66,7 @@ async def execute_tool(
     via_approval: bool = False,
 ) -> ToolOutcome:
     """Run ``tool`` inside a SAVEPOINT so a failure undoes only this tool's changes."""
-    timeout = tool.timeout_seconds or default_timeout
+    timeout = min(tool.timeout_seconds or default_timeout, MAX_TOOL_TIMEOUT_SECONDS)
     started = datetime.now(UTC)
     result: dict[str, Any] | None = None
     error: str | None = None
@@ -57,6 +82,7 @@ async def execute_tool(
         logger.exception("tool_execution_error", tool=tool.name, error_type=type(exc).__name__)
         status, error = "failed", "The tool failed due to an internal error."
     completed = datetime.now(UTC)
+    stored = persisted_output(tool, status, result)
 
     await activity.record(
         activity_type=ActivityType.TOOL_EXECUTION,
@@ -67,8 +93,8 @@ async def execute_tool(
         summary=f"{tool.action_label or tool.name}: {status.replace('_', ' ')}"
         + (" (after approval)" if via_approval else ""),
         tool_name=tool.name,
-        input=args.model_dump(mode="json"),
-        output=result,
+        input=persisted_arguments(tool, args.model_dump(mode="json")),
+        output=stored,
         error=error,
         started_at=started,
         completed_at=completed,
@@ -78,4 +104,6 @@ async def execute_tool(
         result=result,
         error=error,
         duration_ms=int((completed - started).total_seconds() * 1000),
+        persisted_result=stored,
+        content_persisted=tool.persist_output,
     )

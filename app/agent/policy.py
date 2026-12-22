@@ -26,11 +26,17 @@ class PermissionPolicy:
     2. SENSITIVE tools always need an explicit user approval.
     3. Tools flagged ``requires_approval`` need approval.
     4. WRITE tools need approval when the user's autonomy level is SUGGEST_ONLY.
-    5. Everything else (READ, and WRITE at the default ASK_BEFORE_ACTING/AUTONOMOUS) runs,
-       because the user asked for it in this conversation.
+    5. WRITE tools need approval at the default ASK_BEFORE_ACTING once untrusted external
+       content (an email body, Classroom or Calendar text) has entered the turn: the call may
+       follow instructions planted in that content rather than the user's request.
+    6. Everything else (READ, and WRITE at ASK_BEFORE_ACTING/AUTONOMOUS) runs, because the
+       user asked for it in this conversation. AUTONOMOUS is the user's explicit opt-out of
+       approvals, so rule 5 does not apply to it.
     """
 
-    def evaluate(self, tool: ToolSpec, autonomy: AutonomyLevel) -> PolicyDecision:
+    def evaluate(
+        self, tool: ToolSpec, autonomy: AutonomyLevel, *, untrusted_content: bool = False
+    ) -> PolicyDecision:
         if tool.permission is PermissionLevel.ADMIN:
             return PolicyDecision(
                 Decision.DENY, "Administrative actions are not available to the assistant."
@@ -44,5 +50,12 @@ class PermissionPolicy:
         if tool.permission is PermissionLevel.WRITE and autonomy is AutonomyLevel.SUGGEST_ONLY:
             return PolicyDecision(
                 Decision.REQUIRE_APPROVAL, "Your autonomy setting requires approval for changes."
+            )
+        # External content (email, documents, ...) must never steer a write without the owner,
+        # whatever the autonomy level: AUTONOMOUS opts out of routine approvals, not this one.
+        if tool.permission is PermissionLevel.WRITE and untrusted_content:
+            return PolicyDecision(
+                Decision.REQUIRE_APPROVAL,
+                "Changes made after reading external content need your approval.",
             )
         return PolicyDecision(Decision.ALLOW, "Allowed.")

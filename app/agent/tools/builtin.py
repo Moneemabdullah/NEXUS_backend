@@ -272,4 +272,7 @@ BUILTIN_TOOLS: tuple[ToolSpec, ...] = (
 
 
 def build_default_registry() -> ToolRegistry:
-    return ToolRegistry(BUILTIN_TOOLS)
+    """Built-in tools plus the read-only integration tools (Google, weather, daily context)."""
+    from app.agent.tools.integrations import INTEGRATION_TOOLS
+
+    return ToolRegistry((*BUILTIN_TOOLS, *INTEGRATION_TOOLS))

@@ -204,7 +204,7 @@ class ApprovalService:
             via_approval=True,
         )
         if outcome.status == "succeeded":
-            return await self._finish(approval, result=outcome.result)
+            return await self._finish(approval, result=outcome.stored_result)
         return await self._finish(approval, error=outcome.error or "The action failed.")
 
     async def _finish(
