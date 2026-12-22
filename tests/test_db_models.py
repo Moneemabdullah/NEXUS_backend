@@ -15,7 +15,14 @@ EXPECTED_TABLES = {
     "calendar_events",
     "integrations",
     "agent_activities",
+    # Phase 3
+    "conversations",
+    "messages",
+    "approval_requests",
 }
+
+# Tables without an updated_at column (append-only rows).
+APPEND_ONLY_TABLES = {"messages"}
 
 EXPECTED_INDEXES = {
     "users": {"uq_users_email_lower"},
@@ -29,6 +36,7 @@ EXPECTED_INDEXES = {
         "ix_tasks_user_id_status",
     },
     "agent_activities": {
+        "ix_agent_activities_conversation_id",
         "ix_agent_activities_task_id",
         "ix_agent_activities_user_id_created_at",
         "ix_agent_activities_user_id_status",
@@ -37,6 +45,12 @@ EXPECTED_INDEXES = {
         "ix_calendar_events_integration_id",
         "ix_calendar_events_task_id",
         "ix_calendar_events_user_id_starts_at",
+    },
+    "conversations": {"ix_conversations_user_id_last_message_at"},
+    "messages": set(),
+    "approval_requests": {
+        "ix_approval_requests_conversation_id",
+        "ix_approval_requests_user_id_status",
     },
 }
 
@@ -47,6 +61,9 @@ EXPECTED_UNIQUES = {
     "user_profiles": {"uq_user_profiles_user_id"},
     "tasks": {"uq_tasks_user_id_source_external_id"},
     "calendar_events": {"uq_calendar_events_user_id_source_external_id"},
+    "messages": {"uq_messages_conversation_id_sequence"},
+    "conversations": set(),
+    "approval_requests": set(),
 }
 
 EXPECTED_CHECKS = {
@@ -61,11 +78,17 @@ EXPECTED_CHECKS = {
         "ck_tasks_task_source",
         "ck_tasks_task_status",
     },
-    "agent_activities": {"ck_agent_activities_agent_activity_status"},
+    "agent_activities": {
+        "ck_agent_activities_activity_type",
+        "ck_agent_activities_agent_activity_status",
+    },
     "calendar_events": {
         "ck_calendar_events_calendar_event_source",
         "ck_calendar_events_time_order",
     },
+    "conversations": {"ck_conversations_conversation_status"},
+    "messages": {"ck_messages_message_role"},
+    "approval_requests": {"ck_approval_requests_approval_status"},
 }
 
 # (table, column) -> (referred table, ON DELETE)
@@ -82,6 +105,11 @@ EXPECTED_FKS = {
     ("integrations", "user_id"): ("users", "CASCADE"),
     ("agent_activities", "user_id"): ("users", "CASCADE"),
     ("agent_activities", "task_id"): ("tasks", "SET NULL"),
+    ("agent_activities", "conversation_id"): ("conversations", "SET NULL"),
+    ("conversations", "user_id"): ("users", "CASCADE"),
+    ("messages", "conversation_id"): ("conversations", "CASCADE"),
+    ("approval_requests", "user_id"): ("users", "CASCADE"),
+    ("approval_requests", "conversation_id"): ("conversations", "SET NULL"),
 }
 
 
@@ -101,7 +129,8 @@ def test_uuid_primary_key(table_name: str) -> None:
 @pytest.mark.parametrize("table_name", sorted(EXPECTED_TABLES))
 def test_timestamps_are_timezone_aware(table_name: str) -> None:
     table = Base.metadata.tables[table_name]
-    for name in ("created_at", "updated_at"):
+    names = ("created_at",) if table_name in APPEND_ONLY_TABLES else ("created_at", "updated_at")
+    for name in names:
         column = table.c[name]
         assert not column.nullable
         assert column.server_default is not None
@@ -152,3 +181,68 @@ def test_integration_has_no_plaintext_token_columns() -> None:
     columns = set(Base.metadata.tables["integrations"].c.keys())
     assert "encrypted_credentials" in columns
     assert not columns & {"access_token", "refresh_token", "password"}
+
+
+# --- Phase 3 -----------------------------------------------------------------------------------
+
+
+def test_messages_are_append_only() -> None:
+    assert "updated_at" not in Base.metadata.tables["messages"].c
+
+
+def test_message_sequence_unique_per_conversation() -> None:
+    table = Base.metadata.tables["messages"]
+    (uq,) = (c for c in table.constraints if isinstance(c, UniqueConstraint))
+    assert [c.name for c in uq.columns] == ["conversation_id", "sequence"]
+
+
+def test_message_metadata_column_is_named_metadata() -> None:
+    columns = Base.metadata.tables["messages"].c
+    assert "metadata" in columns
+    assert not columns["metadata"].nullable
+
+
+def test_conversation_index_orders_last_message_desc() -> None:
+    (index,) = Base.metadata.tables["conversations"].indexes
+    rendered = [str(e).lower() for e in index.expressions]
+    assert rendered[0].endswith("user_id")
+    assert "last_message_at desc" in rendered[1]
+
+
+def test_approval_status_index_columns() -> None:
+    indexes = {str(i.name): i for i in Base.metadata.tables["approval_requests"].indexes}
+    assert [c.name for c in indexes["ix_approval_requests_user_id_status"].columns] == [
+        "user_id",
+        "status",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("table_name", "column", "values"),
+    [
+        ("conversations", "status", {"active", "archived"}),
+        ("messages", "role", {"system", "user", "assistant", "tool"}),
+        (
+            "approval_requests",
+            "status",
+            {"pending", "approved", "rejected", "expired", "executed", "failed"},
+        ),
+        (
+            "agent_activities",
+            "activity_type",
+            {"chat_turn", "tool_execution", "approval_request", "approval_resolution"},
+        ),
+    ],
+)
+def test_phase3_enum_columns_store_values(table_name: str, column: str, values: set[str]) -> None:
+    col_type = Base.metadata.tables[table_name].c[column].type
+    assert set(getattr(col_type, "enums", [])) == values
+    assert getattr(col_type, "native_enum", True) is False
+
+
+def test_agent_activity_phase3_columns() -> None:
+    table = Base.metadata.tables["agent_activities"]
+    for name in ("conversation_id", "tool_name", "duration_ms"):
+        assert table.c[name].nullable
+    assert not table.c["activity_type"].nullable
+    assert table.c["activity_type"].server_default is not None

@@ -443,3 +443,195 @@ async def test_app_engine_health_and_orm_crud(db_url: URL) -> None:
             assert remaining == []
     finally:
         await engine.dispose()
+
+
+# --- Phase 3: conversations, messages, approvals ---------------------------------------------
+
+
+def insert_conversation(conn: Connection, user_id: uuid.UUID) -> uuid.UUID:
+    conversation_id = uuid.uuid4()
+    conn.execute(
+        text("INSERT INTO conversations (id, user_id) VALUES (:id, :u)"),
+        {"id": conversation_id, "u": user_id},
+    )
+    return conversation_id
+
+
+def insert_message(
+    conn: Connection, conversation_id: uuid.UUID, sequence: int, role: str = "user"
+) -> uuid.UUID:
+    message_id = uuid.uuid4()
+    conn.execute(
+        text("INSERT INTO messages (id, conversation_id, sequence, role) VALUES (:id, :c, :s, :r)"),
+        {"id": message_id, "c": conversation_id, "s": sequence, "r": role},
+    )
+    return message_id
+
+
+def insert_approval(
+    conn: Connection,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID | None = None,
+    status: str = "pending",
+) -> uuid.UUID:
+    approval_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO approval_requests "
+            "(id, user_id, conversation_id, action, tool_name, arguments, status, expires_at) "
+            "VALUES (:id, :u, :c, 'a', 't', CAST('{}' AS jsonb), :st, now())"
+        ),
+        {"id": approval_id, "u": user_id, "c": conversation_id, "st": status},
+    )
+    return approval_id
+
+
+def test_phase3_server_defaults(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    conversation_id = insert_conversation(conn, user_id)
+    insert_message(conn, conversation_id, 1)
+    insert_approval(conn, user_id)
+    conn.execute(
+        text(
+            "INSERT INTO agent_activities (id, user_id, agent, action, summary) "
+            "VALUES (:id, :u, 'assistant', 'x', 's')"
+        ),
+        {"id": uuid.uuid4(), "u": user_id},
+    )
+    conversation = conn.execute(
+        text("SELECT status, message_count, last_message_at FROM conversations WHERE id = :id"),
+        {"id": conversation_id},
+    ).one()
+    assert tuple(conversation) == ("active", 0, None)
+    message = conn.execute(
+        text(
+            "SELECT content, metadata, pg_typeof(metadata)::text AS kind, token_usage "
+            "FROM messages WHERE conversation_id = :c"
+        ),
+        {"c": conversation_id},
+    ).one()
+    assert tuple(message) == ("", {}, "jsonb", None)
+    activity = conn.execute(
+        text("SELECT activity_type, conversation_id, tool_name, duration_ms FROM agent_activities")
+    ).one()
+    assert tuple(activity) == ("tool_execution", None, None, None)
+
+
+def test_message_sequence_unique_per_conversation(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    first = insert_conversation(conn, user_id)
+    second = insert_conversation(conn, user_id)
+    insert_message(conn, first, 1)
+    insert_message(conn, second, 1)  # same sequence in another conversation is fine
+    with pytest.raises(IntegrityError, match="uq_messages_conversation_id_sequence"):
+        insert_message(conn, first, 1)
+
+
+@pytest.mark.parametrize(
+    ("statement", "constraint"),
+    [
+        (
+            "INSERT INTO conversations (id, user_id, status) VALUES (:id, :u, 'deleted')",
+            "ck_conversations_conversation_status",
+        ),
+        (
+            "INSERT INTO approval_requests (id, user_id, action, tool_name, arguments, status, "
+            "expires_at) VALUES (:id, :u, 'a', 't', CAST('{}' AS jsonb), 'PENDING', now())",
+            "ck_approval_requests_approval_status",
+        ),
+        (
+            "INSERT INTO agent_activities (id, user_id, agent, action, summary, activity_type) "
+            "VALUES (:id, :u, 'assistant', 'x', 's', 'chat')",
+            "ck_agent_activities_activity_type",
+        ),
+    ],
+)
+def test_phase3_enum_checks(conn: Connection, statement: str, constraint: str) -> None:
+    user_id = insert_user(conn)
+    with pytest.raises(IntegrityError, match=constraint):
+        conn.execute(text(statement), {"id": uuid.uuid4(), "u": user_id})
+
+
+def test_message_role_check(conn: Connection) -> None:
+    conversation_id = insert_conversation(conn, insert_user(conn))
+    with pytest.raises(IntegrityError, match="ck_messages_message_role"):
+        insert_message(conn, conversation_id, 1, role="function")
+
+
+def test_delete_conversation_cascades_messages_and_nulls_references(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    conversation_id = insert_conversation(conn, user_id)
+    insert_message(conn, conversation_id, 1)
+    insert_message(conn, conversation_id, 2, role="assistant")
+    approval_id = insert_approval(conn, user_id, conversation_id)
+    activity_id = uuid.uuid4()
+    conn.execute(
+        text(
+            "INSERT INTO agent_activities (id, user_id, conversation_id, agent, action, summary) "
+            "VALUES (:id, :u, :c, 'assistant', 'x', 's')"
+        ),
+        {"id": activity_id, "u": user_id, "c": conversation_id},
+    )
+
+    conn.execute(text("DELETE FROM conversations WHERE id = :id"), {"id": conversation_id})
+
+    assert count(conn, "messages", "conversation_id = :c", c=conversation_id) == 0
+    assert conn.execute(
+        text("SELECT conversation_id FROM approval_requests WHERE id = :id"), {"id": approval_id}
+    ).one() == (None,)
+    assert conn.execute(
+        text("SELECT conversation_id FROM agent_activities WHERE id = :id"), {"id": activity_id}
+    ).one() == (None,)
+
+
+def test_delete_user_cascades_phase3_rows(conn: Connection) -> None:
+    user_id = insert_user(conn)
+    keep_id = insert_user(conn, "keep@example.com")
+    conversation_id = insert_conversation(conn, user_id)
+    insert_message(conn, conversation_id, 1)
+    insert_approval(conn, user_id, conversation_id)
+    kept_conversation = insert_conversation(conn, keep_id)
+    insert_approval(conn, keep_id, kept_conversation)
+
+    conn.execute(text("DELETE FROM users WHERE id = :id"), {"id": user_id})
+
+    assert count(conn, "conversations", "user_id = :u", u=user_id) == 0
+    assert count(conn, "approval_requests", "user_id = :u", u=user_id) == 0
+    assert count(conn, "messages", "conversation_id = :c", c=conversation_id) == 0
+    assert count(conn, "conversations", "user_id = :u", u=keep_id) == 1
+    assert count(conn, "approval_requests", "user_id = :u", u=keep_id) == 1
+
+
+def test_conversation_index_is_descending_on_last_message(conn: Connection) -> None:
+    indexdef = conn.execute(
+        text(
+            "SELECT indexdef FROM pg_indexes "
+            "WHERE indexname = 'ix_conversations_user_id_last_message_at'"
+        )
+    ).scalar_one()
+    assert "(user_id, last_message_at DESC)" in indexdef
+
+
+def test_phase3_migration_downgrade_removes_only_phase3(server_url: URL) -> None:
+    with temporary_database(server_url) as url:
+        cfg = alembic_config(url)
+        eng = create_engine(url, poolclass=NullPool)
+        try:
+            command.upgrade(cfg, "head")
+            command.downgrade(cfg, "6fe2bb289b8d")
+            with eng.connect() as c:
+                insp = inspect(c)
+                tables = set(insp.get_table_names())
+                assert not tables & {"conversations", "messages", "approval_requests"}
+                columns = {col["name"] for col in insp.get_columns("agent_activities")}
+                assert not columns & {
+                    "conversation_id",
+                    "activity_type",
+                    "tool_name",
+                    "duration_ms",
+                }
+            command.upgrade(cfg, "head")
+            with eng.connect() as c:
+                assert set(inspect(c).get_table_names()) == EXPECTED_TABLES | {"alembic_version"}
+        finally:
+            eng.dispose()

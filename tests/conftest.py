@@ -1,11 +1,21 @@
 """Shared fixtures: apps are built from explicit Settings so tests ignore the developer's .env."""
 
-from collections.abc import AsyncIterator, Callable
+import os
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event, text
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.core.config import Settings, get_settings
 from app.database.engine import dispose_engine
@@ -60,6 +70,19 @@ def pytest_configure(config: pytest.Config) -> None:
     )
 
 
+# Real credentials that may sit in the developer's environment. Tests never see them.
+ISOLATED_ENV_VARS = (
+    "DATABASE_URL",
+    "DIRECT_URL",
+    "GROQ_API_KEY",
+    "GROQ_MODEL",
+    "API_AUTH_SECRET",
+    "OWNER_EMAIL",
+    "DEV_AUTH_ENABLED",
+    "VERCEL",  # set on the Vercel platform; disables dev auth
+)
+
+
 @pytest.fixture(autouse=True)
 async def _isolate_database_state(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     """Keep real credentials out of tests and reset the lazy engine between tests.
@@ -67,10 +90,96 @@ async def _isolate_database_state(monkeypatch: pytest.MonkeyPatch) -> AsyncItera
     The developer's .env may hold production Neon URLs; tests must never see them through the
     environment or through a cached Settings instance.
     """
-    for var in ("DATABASE_URL", "DIRECT_URL"):
+    for var in ISOLATED_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     get_settings.cache_clear()
     await dispose_engine()
     yield
     get_settings.cache_clear()
     await dispose_engine()
+
+
+# --- Phase 3: database sessions for agent/tool tests ----------------------------------------
+
+
+def _enable_sqlite_fks(dbapi_connection: Any, _record: Any) -> None:
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.close()
+
+
+async def create_sqlite_engine() -> AsyncEngine:
+    """In-memory SQLite with every table created and foreign keys enforced."""
+    import app.models  # noqa: F401  (registers every table)
+    from app.database.base import Base
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+    )
+    event.listen(engine.sync_engine, "connect", _enable_sqlite_fks)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    return engine
+
+
+@pytest.fixture(scope="session")
+def migrated_postgres_url() -> Iterator[URL]:
+    """One throwaway database migrated to head, shared by the async Postgres tests."""
+    raw = os.environ.get(TEST_DATABASE_URL_ENV)
+    if not raw:
+        pytest.skip(
+            f"{TEST_DATABASE_URL_ENV} is not set; PostgreSQL tests need a disposable server"
+        )
+    from alembic import command
+
+    from app.database.url import to_sqlalchemy_url
+    from tests.test_db_postgres import alembic_config, temporary_database
+
+    url = to_sqlalchemy_url(raw, env_var=TEST_DATABASE_URL_ENV)
+    if url.host and "neon" in url.host:
+        pytest.fail(f"{TEST_DATABASE_URL_ENV} must not point at Neon; use a disposable server")
+    with temporary_database(url) as db_url:
+        command.upgrade(alembic_config(db_url), "head")
+        yield db_url
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
+async def session_factory(
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    """Session factory on SQLite and (when $TEST_DATABASE_URL is set) on migrated PostgreSQL.
+
+    PostgreSQL tables are truncated after each test, so tests may commit freely.
+    """
+    if request.param == "sqlite":
+        engine = await create_sqlite_engine()
+    else:
+        url: URL = request.getfixturevalue("migrated_postgres_url")
+        engine = create_async_engine(url, poolclass=NullPool)
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        if request.param == "postgres":
+            from app.database.base import Base
+
+            tables = ", ".join(t.name for t in Base.metadata.sorted_tables)
+            async with engine.begin() as conn:
+                await conn.execute(text(f"TRUNCATE {tables} CASCADE"))
+        await engine.dispose()
+
+
+@pytest.fixture
+async def db_session(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[AsyncSession]:
+    async with session_factory() as session:
+        yield session
+
+
+@pytest.fixture
+async def sqlite_session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = await create_sqlite_engine()
+    try:
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
