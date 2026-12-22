@@ -1,0 +1,16 @@
+# Keep local-only and dev-only files out of the Vercel upload / function bundle.
+.venv/
+.git/
+.env
+.env.*
+!.env.example
+tests/
+docs/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.vercel/
