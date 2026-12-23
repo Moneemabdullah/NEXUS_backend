@@ -137,9 +137,13 @@ class Settings(BaseSettings):
     agent_max_tool_calls_per_turn: int = Field(default=8, ge=1, le=50)
     agent_turn_timeout_seconds: float = Field(default=90.0, gt=0, le=280)
     agent_default_tool_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+    # Estimated tokens of tool definitions sent per model call; 0 sends every tool. The
+    # provider rejects a request over the model's limit (Groq free tier: about 8000 tokens
+    # for prompt plus max_tokens), and all tools together exceed that.
+    agent_tool_budget_tokens: int = Field(default=3200, ge=0, le=100_000)
     # Context window budgeting (token counts are estimated, ~4 characters per token).
     context_max_history_messages: int = Field(default=30, ge=0, le=200)
-    context_max_history_tokens: int = Field(default=6000, ge=0, le=100_000)
+    context_max_history_tokens: int = Field(default=2000, ge=0, le=100_000)
     # Timezone used for "now" when the user profile has none.
     default_timezone: str = "Asia/Dhaka"
     approval_ttl_minutes: int = Field(default=60, ge=1, le=7 * 24 * 60)

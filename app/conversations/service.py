@@ -356,6 +356,7 @@ class ConversationService:
                 max_iterations=self.settings.agent_max_iterations,
                 max_tool_calls=self.settings.agent_max_tool_calls_per_turn,
                 default_tool_timeout=self.settings.agent_default_tool_timeout_seconds,
+                tool_budget_tokens=self.settings.agent_tool_budget_tokens or None,
             ),
             approval_ttl=timedelta(minutes=self.settings.approval_ttl_minutes),
             now=self.now,

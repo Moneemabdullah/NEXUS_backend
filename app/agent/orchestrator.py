@@ -32,6 +32,7 @@ from app.agent.approvals import create_approval
 from app.agent.context import UNTRUSTED_PROACTIVE_NOTICE, UNTRUSTED_REPLY_NOTE
 from app.agent.executor import MAX_TOOL_TIMEOUT_SECONDS, execute_tool
 from app.agent.policy import Decision, PermissionPolicy
+from app.agent.tool_router import select_tool_names
 from app.agent.tools.base import ToolContext, ToolError, ToolSpec, persisted_arguments
 from app.agent.tools.registry import ArgumentValidationError, ToolRegistry
 from app.ai.errors import LLMInvalidRequestError
@@ -73,6 +74,9 @@ class OrchestratorLimits:
     max_iterations: int
     max_tool_calls: int
     default_tool_timeout: float
+    # Token budget for the tool definitions sent per model call (see app.agent.tool_router).
+    # None: every tool, with its full schema.
+    tool_budget_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,7 +140,15 @@ class Orchestrator:
         it counts like a tool that returned untrusted content (policy rule 5)."""
         conversation = list(messages)
         result = TurnResult(final_message="", new_messages=[], state=TurnState.COMPLETED)
-        tools = self.registry.definitions()
+        if self.limits.tool_budget_tokens is None:
+            tools = self.registry.definitions()
+        else:
+            tools = self.registry.definitions(
+                select_tool_names(
+                    self.registry, conversation, budget_tokens=self.limits.tool_budget_tokens
+                ),
+                compact=True,
+            )
         executed_writes: set[str] = set()
         # Sources of untrusted external content in this turn (see policy rule 5): tools that
         # returned it, plus what the context already holds.
