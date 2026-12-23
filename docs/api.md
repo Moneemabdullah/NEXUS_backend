@@ -7,8 +7,8 @@ against it as if it were live.
 
 Current version: `0.1.0` (Phases 1–2 done; Phase 3 AI core and Phase 4 Telegram integration
 implemented and verified; Phase 5 Google Calendar/Classroom/Gmail and Open-Meteo weather
-implemented with mocked tests; the live Google OAuth connection and weather were verified
-locally, live Google data sync is pending. Phase 6 planning, tasks, reminders, reports,
+implemented with mocked tests; the live Google OAuth connection, Calendar and Gmail sync and
+weather were verified locally, live Classroom coursework is not yet exercised. Phase 6 planning, tasks, reminders, reports,
 documents and automation endpoints are implemented and tested locally with mocks; scheduled
 automation has not been verified on a deployment yet. See the README for verification status).
 
@@ -805,8 +805,10 @@ Status values:
 | `failed` | Permanent failure (`chat_unreachable`, `bad_request`, `telegram_not_linked`, …) or `retries_exhausted`. |
 | `unknown` | The send timed out; it may have arrived. Never re-sent automatically. |
 
-There is no scheduler yet: a notification left `queued` (long Telegram `retry_after`, repeated
-5xx) stays queued until the Phase 8 scheduler calls `NotificationService.deliver_due()`. That
+A notification left `queued` (long Telegram `retry_after`, repeated 5xx) is retried when
+`NotificationService.deliver_due()` runs: since Phase 6 the `reminder_dispatch` automation job
+calls it on every tick (see [automation.md](automation.md)), so retries happen only when ticks
+arrive. That
 method first moves `sending` rows older than 10 minutes to `unknown` (`error_summary`
 `stuck_sending`, never resent), then delivers due `queued` rows.
 
@@ -944,8 +946,10 @@ credentials are deleted anyway.
 
 ## Google synchronization
 
-Nothing syncs in the background. Data is synced by `POST /integrations/google/sync`, or on
-demand by agent tools and `?refresh=true` (see
+Data is synced by `POST /integrations/google/sync`, on demand by agent tools and
+`?refresh=true`, and, since Phase 6, by the `google_sync` automation job (every
+`GOOGLE_SYNC_STALE_MINUTES`, default 30, only when automation ticks arrive; see
+[automation.md](automation.md)) (see
 [integrations/google.md](integrations/google.md#7-synchronization)).
 
 ### `POST /api/v1/integrations/google/sync`

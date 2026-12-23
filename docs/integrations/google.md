@@ -338,8 +338,8 @@ curl -sS -X POST "$NEXUS/api/v1/integrations/google/revoke" \
 
 ## 7. Synchronization
 
-There is **no background worker or scheduler** (NEXUS runs on Vercel serverless functions).
-Data is synced only when a request asks for it:
+There is **no background worker** (NEXUS runs on Vercel serverless functions). Data is
+synced only when a request asks for it:
 
 - **Explicit:** `POST /api/v1/integrations/google/sync` (body optional:
   `{"services": ["gmail"], "notify": true}`). It syncs the requested services that were
@@ -350,9 +350,10 @@ Data is synced only when a request asks for it:
   services in a single run. A failure never fails the read: the stored data is returned
   with `source_status` describing the problem. While the connection needs reauthorization,
   this check returns `reauthorization_required` at once, without calling Google.
-- **Future:** a Vercel Cron / Schedules job can call the sync endpoint (with the bearer
-  secret) periodically. That arrives with the scheduled-automation phase; nothing schedules
-  it today.
+- **Scheduled (Phase 6):** the `google_sync` automation job syncs every
+  `GOOGLE_SYNC_STALE_MINUTES` (default 30) when an authenticated automation tick arrives
+  (Vercel Schedules, the daily cron or an external pinger). Without ticks nothing syncs on
+  its own. See [../automation.md](../automation.md) and [vercel-cron.md](vercel-cron.md).
 
 The response is a report with one result per resource:
 
@@ -563,7 +564,7 @@ Google call with `tests/google_fakes.py` and never touch the network.
 | `504 external_timeout` / `502 external_service_error` | Google was slow or unavailable. Retry later; stored data stays readable. |
 | `502 credential_decryption_failed` | The encryption key changed or was lost (section 4). Disconnect and reconnect. |
 | The callback on a preview deployment returns a Vercel login page | Vercel Deployment Protection blocks Google's redirect. Use the production domain for `GOOGLE_REDIRECT_URI`. |
-| Data looks old | Check `GET /context/sync-status`; call `POST /integrations/google/sync` or use `?refresh=true`. Nothing syncs in the background. |
+| Data looks old | Check `GET /context/sync-status`; call `POST /integrations/google/sync` or use `?refresh=true`. Check `GET /automation/status`: scheduled sync runs only when ticks arrive. |
 
 ## 12. Calendar changes (Phase 6, opt-in)
 

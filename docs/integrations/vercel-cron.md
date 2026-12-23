@@ -91,7 +91,7 @@ touching `CRON_SECRET`.
 2. Set `AUTOMATION_PINGER_SECRET` = `<generate-32+-random-chars>` in Vercel (Production,
    Sensitive) and redeploy.
 3. On [cron-job.org](https://cron-job.org) create a cron job:
-   - **URL**: `https://nexxusagent.asf.run/api/v1/automation/tick`
+   - **URL**: `https://<your-domain>/api/v1/automation/tick`
    - **Schedule**: every 5 minutes
    - **Request method** (Advanced): `POST`
    - **Headers** (Advanced): `Authorization` = `Bearer <AUTOMATION_PINGER_SECRET>`
@@ -113,7 +113,7 @@ across all sources, or extra ticks get `429 rate_limited`.
    if you can):
 
    ```bash
-   curl -sS -X POST https://nexxusagent.asf.run/api/v1/automation/tick \
+   curl -sS -X POST https://<your-domain>/api/v1/automation/tick \
      -H "Authorization: Bearer <CRON_SECRET>"
    ```
 
@@ -122,7 +122,7 @@ across all sources, or extra ticks get `429 rate_limited`.
 3. Check health with the owner API key:
 
    ```bash
-   curl -sS https://nexxusagent.asf.run/api/v1/automation/status \
+   curl -sS https://<your-domain>/api/v1/automation/status \
      -H "Authorization: Bearer <API_AUTH_SECRET>"
    ```
 
